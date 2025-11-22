@@ -48,11 +48,15 @@ try:
         else:
             bot_input_ids = new_input_ids
         
+        # Limit input length to prevent memory issues
+        if bot_input_ids.shape[-1] > 800:
+            bot_input_ids = new_input_ids
+        
         # Generate response
         with torch.no_grad():
             chat_history_ids = model.generate(
                 bot_input_ids,
-                max_length=1000,
+                max_length=bot_input_ids.shape[-1] + 100,
                 pad_token_id=tokenizer.eos_token,
                 temperature=0.8,
                 top_k=50,
@@ -63,14 +67,11 @@ try:
         # Decode and print the response
         response = tokenizer.decode(chat_history_ids[:, bot_input_ids.shape[-1]:][0], skip_special_tokens=True)
         print(f"\nDolphin: {response}\n")
-        
-        # Reset history if it gets too long
-        if chat_history_ids.shape[-1] > 800:
-            chat_history_ids = None
 
 except ImportError as e:
     print(f"Installation error: {e}")
     print("Please run: pip install transformers torch")
 except Exception as e:
     print(f"Error: {e}")
-    print("The model couldn't load. This requires adequate memory.")
+    import traceback
+    traceback.print_exc()
