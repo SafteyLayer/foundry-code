@@ -15,7 +15,7 @@ try:
     print("Loading AI model (20 seconds)...")
     
     tokenizer = AutoTokenizer.from_pretrained(model_id)
-    tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.pad_token_id = tokenizer.eos_token_id
     
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
@@ -57,7 +57,7 @@ try:
             chat_history_ids = model.generate(
                 bot_input_ids,
                 max_length=bot_input_ids.shape[-1] + 100,
-                pad_token_id=tokenizer.eos_token,
+                pad_token_id=tokenizer.eos_token_id,
                 temperature=0.8,
                 top_k=50,
                 top_p=0.9,
