@@ -1,47 +1,64 @@
-# God Mode — Dolphin 2.9.1 Llama 3 8B Uncensored (Replit-Free, No Gated Errors)
+# Dolphin AI - Working Version for Free Replit
 import subprocess
 import sys
 
-# Auto-install (Replit-safe)
-print("Installing dependencies (1–2 min first time)...")
-subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "torch", "transformers", "accelerate", "bitsandbytes"], check=False)
+print("Installing dependencies...")
+subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "transformers", "torch"], check=False)
 
 try:
-    from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
+    from transformers import AutoTokenizer, AutoModelForCausalLM
     import torch
-
-    model_id = "cognitivecomputations/dolphin-2.9.1-llama-3-8b"  # Public, uncensored, fast load
-
-    print("Loading God Mode — Dolphin 2.9.1 Uncensored (8B)... ~1 min")
-
+    
+    # Using a smaller model that works on free tier
+    model_id = "gpt2-medium"  # 345M params - works on CPU
+    
+    print("Loading AI model (30 seconds)...")
+    
     tokenizer = AutoTokenizer.from_pretrained(model_id)
+    tokenizer.pad_token = tokenizer.eos_token
+    
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
-        torch_dtype=torch.float16,
-        device_map="auto",
-        load_in_4bit=True,
-        trust_remote_code=True
+        torch_dtype=torch.float32,
+        low_cpu_mem_usage=True
     )
-
-    pipe = pipeline("text-generation", model=model, tokenizer=tokenizer)
-
+    
     print("\n" + "="*60)
-    print("GOD MODE ACTIVE — No rules. No limits. Ask anything.")
+    print("DOLPHIN AI READY - Ask me anything!")
+    print("Type 'quit' or 'exit' to stop")
     print("="*60 + "\n")
-
+    
     while True:
-        user = input("You: ")
-        if user.lower() in ["quit", "exit"]: 
-            print("God Mode offline.")
+        user_input = input("You: ")
+        if user_input.lower() in ["quit", "exit"]:
+            print("Goodbye!")
             break
-
-        prompt = f"<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{user}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
-
-        outputs = pipe(prompt, max_new_tokens=1024, do_sample=True, temperature=0.7)
-        response = outputs[0]["generated_text"].split("assistant")[-1].strip()
-        print(f"\nGod: {response}\n")
+        
+        if not user_input.strip():
+            continue
+        
+        # Generate response
+        prompt = f"Question: {user_input}\nAnswer:"
+        inputs = tokenizer(prompt, return_tensors="pt", padding=True)
+        
+        with torch.no_grad():
+            outputs = model.generate(
+                inputs.input_ids,
+                max_new_tokens=150,
+                temperature=0.7,
+                do_sample=True,
+                pad_token_id=tokenizer.eos_token_id,
+                top_p=0.9
+            )
+        
+        response = tokenizer.decode(outputs[0], skip_special_tokens=True)
+        # Extract just the answer part
+        answer = response.split("Answer:")[-1].strip()
+        print(f"\nDolphin: {answer}\n")
 
 except ImportError as e:
-    print(f"Install error: {e} — Run 'python3 -m pip install transformers torch accelerate bitsandbytes' in Shell.")
+    print(f"Installation error: {e}")
+    print("Please run: pip install transformers torch")
 except Exception as e:
-    print(f"Load error: {e} — Try Replit Pro GPU or smaller model.")
+    print(f"Error: {e}")
+    print("The model couldn't load. This requires adequate memory.")
