@@ -1,4 +1,4 @@
-# Dolphin AI - Working Version for Free Replit
+# Dolphin AI - Conversational AI Chat
 import subprocess
 import sys
 
@@ -9,17 +9,16 @@ try:
     from transformers import AutoTokenizer, AutoModelForCausalLM
     import torch
     
-    # Using a smaller model that works on free tier
-    model_id = "gpt2-medium"  # 345M params - works on CPU
+    # Using DialoGPT - specifically designed for conversations
+    model_id = "microsoft/DialoGPT-medium"
     
-    print("Loading AI model (30 seconds)...")
+    print("Loading AI model (20 seconds)...")
     
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     tokenizer.pad_token = tokenizer.eos_token
     
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
-        torch_dtype=torch.float32,
         low_cpu_mem_usage=True
     )
     
@@ -27,6 +26,9 @@ try:
     print("DOLPHIN AI READY - Ask me anything!")
     print("Type 'quit' or 'exit' to stop")
     print("="*60 + "\n")
+    
+    # Keep conversation history for context
+    chat_history_ids = None
     
     while True:
         user_input = input("You: ")
@@ -37,24 +39,34 @@ try:
         if not user_input.strip():
             continue
         
-        # Generate response
-        prompt = f"Question: {user_input}\nAnswer:"
-        inputs = tokenizer(prompt, return_tensors="pt", padding=True)
+        # Encode the user input
+        new_input_ids = tokenizer.encode(user_input + tokenizer.eos_token, return_tensors='pt')
         
+        # Append to chat history
+        if chat_history_ids is not None:
+            bot_input_ids = torch.cat([chat_history_ids, new_input_ids], dim=-1)
+        else:
+            bot_input_ids = new_input_ids
+        
+        # Generate response
         with torch.no_grad():
-            outputs = model.generate(
-                inputs.input_ids,
-                max_new_tokens=150,
-                temperature=0.7,
-                do_sample=True,
-                pad_token_id=tokenizer.eos_token_id,
-                top_p=0.9
+            chat_history_ids = model.generate(
+                bot_input_ids,
+                max_length=1000,
+                pad_token_id=tokenizer.eos_token,
+                temperature=0.8,
+                top_k=50,
+                top_p=0.9,
+                do_sample=True
             )
         
-        response = tokenizer.decode(outputs[0], skip_special_tokens=True)
-        # Extract just the answer part
-        answer = response.split("Answer:")[-1].strip()
-        print(f"\nDolphin: {answer}\n")
+        # Decode and print the response
+        response = tokenizer.decode(chat_history_ids[:, bot_input_ids.shape[-1]:][0], skip_special_tokens=True)
+        print(f"\nDolphin: {response}\n")
+        
+        # Reset history if it gets too long
+        if chat_history_ids.shape[-1] > 800:
+            chat_history_ids = None
 
 except ImportError as e:
     print(f"Installation error: {e}")
