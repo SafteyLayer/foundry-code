@@ -56,21 +56,31 @@ FORCE_CODE_RE = re.compile(r"^/code(?:\s+|$)", re.I)
 SCRIPT_PATH = Path(__file__).resolve().with_name("workspace_script.py")
 REQUEST_TIMEOUT_SECONDS = 90
 SCRIPT_TIMEOUT_SECONDS = 120
+MAX_TRACEBACK_REPAIRS = 3
 SCRIPT_ENV_ALLOWLIST = {
     "HOME",
     "LANG",
     "LC_ALL",
-    "LC_CTYPE",
     "PATH",
-    "PATHEXT",
-    "PYTHONIOENCODING",
-    "PYTHONUNBUFFERED",
-    "SYSTEMROOT",
-    "TEMP",
-    "TMP",
-    "TMPDIR",
-    "WINDIR",
+    "PYTHONPATH",
 }
+SENSITIVE_ENV_NAME_RE = re.compile(
+    r"secret|token|key|password|passwd|credential|auth|cookie|private",
+    re.I,
+)
+API_KEY_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{16,}\b", re.I),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bya29\.[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\b(?:gsk_|hf_)[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bnvapi-[A-Za-z0-9_-]{20,}\b"),
+)
 
 PROVIDERS = {
     "gemini": {
@@ -132,6 +142,24 @@ def classify_request(prompt: str) -> tuple[bool, str]:
         and CODE_ACTION_RE.search(prompt)
     )
     return is_programming_request, prompt
+
+
+def redact_sensitive_output(text: str) -> str:
+    """Mask active secrets, recognizable API keys, and this workspace path."""
+    secret_values = {
+        value
+        for name, value in os.environ.items()
+        if SENSITIVE_ENV_NAME_RE.search(name) and len(value) >= 8
+    }
+    for value in sorted(secret_values, key=len, reverse=True):
+        text = text.replace(value, "[redacted]")
+    for pattern in API_KEY_PATTERNS:
+        text = pattern.sub("[redacted]", text)
+
+    workspace_path = str(Path(__file__).resolve().parent)
+    if workspace_path:
+        text = text.replace(workspace_path, "[workspace]")
+    return text
 
 
 def _usage_count(usage: dict[str, Any], *keys: str) -> int | None:
@@ -401,6 +429,7 @@ def _ask_for_user_fix(assistant: CodingAssistant, current_code: str) -> str | No
 def _request_error_fix(
     assistant: CodingAssistant, current_code: str, stderr: str
 ) -> str:
+    stderr = redact_sensitive_output(stderr)
     request = (
         "The user ran the current Python script and it failed. Return a complete "
         "corrected Python file in exactly one ```python code block, with no prose. "
@@ -416,10 +445,13 @@ def _request_error_fix(
 def _run_script() -> subprocess.CompletedProcess[str]:
     CONSOLE.print(
         "[warning]This runs generated code on this workspace with your account's "
-        "permissions. Review it first. The timeout is not a security sandbox.[/warning]"
+        "permissions. Subprocess secret isolation and output redaction are active: "
+        "the subprocess receives only PATH, PYTHONPATH, LANG, LC_ALL, and HOME when "
+        "available, and captured output is redacted before display or repair. "
+        "This is not a security sandbox.[/warning]"
     )
     try:
-        return subprocess.run(
+        result = subprocess.run(
             [sys.executable, str(SCRIPT_PATH)],
             cwd=SCRIPT_PATH.parent,
             text=True,
@@ -432,23 +464,35 @@ def _run_script() -> subprocess.CompletedProcess[str]:
                 if key in SCRIPT_ENV_ALLOWLIST
             },
         )
+        result.stdout = redact_sensitive_output(result.stdout or "")
+        result.stderr = redact_sensitive_output(result.stderr or "")
+        return result
     except subprocess.TimeoutExpired as error:
+        stdout = error.stdout or ""
         stderr = error.stderr or ""
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode("utf-8", errors="replace")
         if isinstance(stderr, bytes):
             stderr = stderr.decode("utf-8", errors="replace")
+        captured = redact_sensitive_output(
+            "\n".join(part for part in (stdout, stderr) if part)
+        )
         raise AssistantError(
-            f"Script exceeded the {SCRIPT_TIMEOUT_SECONDS}-second timeout.\n{stderr}"
+            f"Script exceeded the {SCRIPT_TIMEOUT_SECONDS}-second timeout.\n{captured}"
         ) from None
     except OSError as error:
-        raise AssistantError(f"Could not run script: {error}") from None
+        raise AssistantError(
+            f"Could not run script: {redact_sensitive_output(str(error))}"
+        ) from None
 
 
 def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
     _save_code(code)
     _show_code(code)
+    traceback_repair_attempts = 0
     while True:
         choice = Prompt.ask(
-            "[R]un, [F]ix, or [C]ontinue",
+            "[R]un (secrets isolated; output redacted), [F]ix, or [C]ontinue",
             choices=["r", "f", "c"],
             default="c",
             case_sensitive=False,
@@ -461,6 +505,7 @@ def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
                 if fixed is None:
                     continue
                 code = fixed
+                traceback_repair_attempts = 0
                 _save_code(code)
                 _show_code(code)
             except AssistantError as error:
@@ -469,21 +514,47 @@ def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
 
         try:
             result = _run_script()
-            if result.stdout.strip():
-                CONSOLE.print(Panel(result.stdout.rstrip(), title="Script output", border_style="cyan"))
+            stdout = redact_sensitive_output(result.stdout or "")
+            stderr_output = redact_sensitive_output(result.stderr or "")
+            if stdout.strip():
+                CONSOLE.print(Panel(stdout.rstrip(), title="Script output", border_style="cyan"))
             if result.returncode == 0:
                 CONSOLE.print("[success]Script finished successfully.[/success]")
                 return
-            stderr = result.stderr.strip() or f"Process exited with status {result.returncode}."
+            stderr = stderr_output.strip() or f"Process exited with status {result.returncode}."
+            if traceback_repair_attempts >= MAX_TRACEBACK_REPAIRS:
+                CONSOLE.print(
+                    "[warning]Automatic traceback repair limit reached "
+                    f"({MAX_TRACEBACK_REPAIRS} attempts). No further automatic "
+                    "repair requests will be sent for this script.[/warning]"
+                )
+                continue
             CONSOLE.print(Panel(stderr[-12000:], title="Script traceback", border_style="error"))
             CONSOLE.print("Sending the traceback to the model for a corrected version…")
+            traceback_repair_attempts += 1
             code = _request_error_fix(assistant, code, stderr)
             _save_code(code)
             _show_code(code)
             # The patched version is shown and saved, but is never rerun without
             # another explicit Run choice from the user.
+            if traceback_repair_attempts >= MAX_TRACEBACK_REPAIRS:
+                CONSOLE.print(
+                    "[warning]Automatic traceback repair limit reached "
+                    f"({MAX_TRACEBACK_REPAIRS} attempts). Review the patched script; "
+                    "choose Run explicitly to execute it.[/warning]"
+                )
         except AssistantError as error:
-            CONSOLE.print(Panel(str(error), title="Run or repair failed", border_style="error"))
+            CONSOLE.print(Panel(
+                redact_sensitive_output(str(error)),
+                title="Run or repair failed",
+                border_style="error",
+            ))
+            if traceback_repair_attempts >= MAX_TRACEBACK_REPAIRS:
+                CONSOLE.print(
+                    "[warning]Automatic traceback repair limit reached "
+                    f"({MAX_TRACEBACK_REPAIRS} attempts). No further automatic "
+                    "repair requests will be sent for this script.[/warning]"
+                )
             return
 
 
