@@ -1,36 +1,40 @@
+import asyncio
 import urllib.request
 import json
 
 
-def main():
-    top_stories_url = (
-        "https://hacker-news.firebaseio.com/v0/topstories.json?print=pretty"
-    )
+async def fetch_trending_coins():
+    url = "https://api.coingecko.com/api/v3/search/trending"
+
+    def _fetch():
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"}
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as response:
+            return json.loads(response.read().decode())
 
     try:
-        # Fetch top story IDs
-        with urllib.request.urlopen(top_stories_url) as response:
-            story_ids = json.loads(response.read().decode())
+        # Run the blocking network call in an executor to keep it async-compatible
+        loop = asyncio.get_running_loop()
+        data = await loop.run_in_executor(None, _fetch)
 
-        # Take the top 5
-        top_5_ids = story_ids[:5]
+        # The CoinGecko trending endpoint returns a list under the 'coins' key
+        trending_coins = data.get("coins", [])
 
-        print("Top 5 Hacker News Stories:\n" + "=" * 30)
+        print("Top 3 Trending Coins on CoinGecko:\n")
 
-        for i, story_id in enumerate(top_5_ids, 1):
-            story_url = f"https://hacker-news.firebaseio.com/v0/item/{story_id}.json?print=pretty"
-            with urllib.request.urlopen(story_url) as story_response:
-                story_data = json.loads(story_response.read().decode())
-
-            title = story_data.get("title", "No Title")
-            score = story_data.get("score", 0)
-
-            print(f"{i}. {title}")
-            print(f"   Score: {score} points\n")
+        # Iterate through the top 3 coins
+        for index, item in enumerate(trending_coins[:3], start=1):
+            coin = item.get("item", {})
+            name = coin.get("name")
+            symbol = coin.get("symbol")
+            print(f"{index}. {name} ({symbol.upper()})")
 
     except Exception as e:
-        print(f"An error occurred while fetching data from Hacker News: {e}")
+        print(f"An error occurred: {e}")
 
 
 if __name__ == "__main__":
-    main()
+    # Run the async function using asyncio's event loop
+    asyncio.run(fetch_trending_coins())
