@@ -122,7 +122,7 @@ def print_table(title, items, prev_rates, is_positive=True):
     return next_prev_rates
 
 
-def fetch_and_process(prev_rates):
+def fetch_and_process(prev_rates, top_n=5):
     try:
         data = fetch_hyperliquid_data()
     except Exception as e:
@@ -184,15 +184,15 @@ def fetch_and_process(prev_rates):
     # Sort assets by annualized funding rate
     valid_assets.sort(key=lambda x: x[1], reverse=True)
 
-    top_positive = valid_assets[:5]
-    top_negative = sorted(valid_assets, key=lambda x: x[1])[:5]
+    top_positive = valid_assets[:top_n]
+    top_negative = sorted(valid_assets, key=lambda x: x[1])[:top_n]
 
     print(f"\n[{timestamp_str}] Live Perpetual Funding Rates (Filtered)")
     print(f"Total matching assets: {len(valid_assets)}")
 
     # Print top positive
     next_prev_pos = print_table(
-        "Top 5 Highest Positive Annualized Funding Rates",
+        f"Top {top_n} Highest Positive Annualized Funding Rates",
         top_positive,
         prev_rates,
         is_positive=True,
@@ -200,7 +200,7 @@ def fetch_and_process(prev_rates):
 
     # Print top negative
     next_prev_neg = print_table(
-        "Top 5 Lowest Negative Annualized Funding Rates",
+        f"Top {top_n} Lowest Negative Annualized Funding Rates",
         top_negative,
         prev_rates,
         is_positive=False,
@@ -229,19 +229,25 @@ def main():
         default=60,
         help="Polling interval in seconds (default: 60)",
     )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=5,
+        help="Limit how many positive and negative rows are printed (default: 5)",
+    )
     args = parser.parse_args()
 
     prev_rates = init_db()
 
     if args.once:
-        fetch_and_process(prev_rates)
+        fetch_and_process(prev_rates, top_n=args.top)
     else:
         print(
-            f"Starting Hyperliquid funding rate monitor (interval: {args.interval}s)... Press Ctrl+C to exit."
+            f"Starting Hyperliquid funding rate monitor (interval: {args.interval}s, top: {args.top})... Press Ctrl+C to exit."
         )
         try:
             while True:
-                _, _, next_prev_rates = fetch_and_process(prev_rates)
+                _, _, next_prev_rates = fetch_and_process(prev_rates, top_n=args.top)
                 if next_prev_rates:
                     prev_rates = next_prev_rates
                 time.sleep(args.interval)

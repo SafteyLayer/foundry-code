@@ -1,20 +1,34 @@
 import argparse
-from datetime import datetime, timezone
+import datetime
 import json
 import sqlite3
+import sys
 import time
 import urllib.request
 
-API_URL = "https://api.hyperliquid.xyz/info"
-DB_NAME = "hl_funding.db"
+DB_FILE = "hl_funding.db"
 
-# Filters
-MIN_OI_USD = 5_000_000.0
-MIN_VOL_24H = 1_000_000.0
+
+def fetch_hyperliquid_data():
+    url = "https://api.hyperliquid.xyz/info"
+    payload = json.dumps({"type": "metaAndAssetCtxs"}).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0",
+        },
+        method="POST",
+    )
+
+    with urllib.request.urlopen(req) as response:
+        return json.loads(response.read().decode("utf-8"))
 
 
 def init_db():
-    conn = sqlite3.connect(DB_NAME)
+    conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -24,172 +38,215 @@ def init_db():
             ann_funding REAL,
             mark_px REAL,
             oi_usd REAL,
-            vol_24h REAL
+            vol_24h REAL,
+            PRIMARY KEY (timestamp_utc, coin)
         )
     """
     )
     conn.commit()
+
+    # Pre-populate prev_rates from the most recent timestamp in the database
+    cursor.execute(
+        """
+        SELECT coin, ann_funding 
+        FROM funding_snapshots 
+        WHERE timestamp_utc = (SELECT MAX(timestamp_utc) FROM funding_snapshots)
+    """
+    )
+    prev_rates = {row[0]: row[1] for row in cursor.fetchall()}
+
+    conn.close()
+    return prev_rates
+
+
+def save_snapshot(timestamp_str, valid_assets):
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+
+    for coin, ann_rate, mark_px, oi_usd, vol_24h in valid_assets:
+        cursor.execute(
+            """
+            INSERT INTO funding_snapshots (timestamp_utc, coin, ann_funding, mark_px, oi_usd, vol_24h)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """,
+            (timestamp_str, coin, ann_rate, mark_px, oi_usd, vol_24h),
+        )
+
+    conn.commit()
     conn.close()
 
 
-def fetch_data():
-    # Payload for metaAndAssetCtxs which contains asset contexts and metadata
-    payload = {"type": "metaAndAssetCtxs"}
-    req = urllib.request.Request(
-        API_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+def format_currency(val):
+    if val >= 1_000_000_000:
+        return f"${val / 1_000_000_000:,.2f}B"
+    elif val >= 1_000_000:
+        return f"${val / 1_000_000:,.2f}M"
+    elif val >= 1_000:
+        return f"${val / 1_000:,.2f}K"
+    else:
+        return f"${val:,.2f}"
+
+
+def print_table(title, items, prev_rates, is_positive=True):
+    print(f"\n{title}")
+    print("-" * 115)
+    print(
+        f"{'Coin':<10} | {'Ann. Funding':<14} | {'Delta':<10} | {'Mark Price':<12} | {'Open Interest':<16} | {'24h Volume':<16}"
     )
-    with urllib.request.urlopen(req, timeout=10) as response:
-        return json.loads(response.read().decode("utf-8"))
+    print("-" * 115)
 
+    if not items:
+        print(f"{'No matching assets found':<115}")
+        return
 
-def process_snapshot(prev_rates):
-    try:
-        data = fetch_data()
-        # The response is typically a list: [meta, [assetContexts...]]
-        if not isinstance(data, list) or len(data) < 2:
-            print("Unexpected API response structure.")
-            return prev_rates
+    next_prev_rates = {}
+    for coin, ann_rate, mark_px, oi_usd, vol_24h in items:
+        next_prev_rates[coin] = ann_rate
+        rate_str = f"{ann_rate:+6.2f}%" if is_positive else f"{ann_rate:6.2f}%"
 
-        meta = data[0]
-        asset_ctxs = data[1]
+        # Calculate delta from previous rate
+        if coin in prev_rates:
+            delta = ann_rate - prev_rates[coin]
+            delta_str = f"{delta:+6.2f}%"
+        else:
+            delta_str = f"{'--':<7}"
 
-        universe = meta.get("universe", [])
+        price_str = f"${mark_px:,.4f}" if mark_px < 1 else f"${mark_px:,.2f}"
+        oi_str = format_currency(oi_usd)
+        vol_str = format_currency(vol_24h)
 
-        timestamp_utc = (
-            datetime.now(timezone.utc)
-            .replace(microsecond=0)
-            .isoformat()
-            .replace("+00:00", "Z")
+        print(
+            f"{coin:<10} | {rate_str:<14} | {delta_str:<10} | {price_str:<12} | {oi_str:<16} | {vol_str:<16}"
         )
+    print("-" * 115)
+    return next_prev_rates
 
-        rows_to_insert = []
-        current_display_data = []
-        current_rates = {}
 
-        for i, asset_info in enumerate(universe):
-            if i >= len(asset_ctxs):
-                break
-            coin = asset_info.get("name")
-            ctx = asset_ctxs[i]
+def fetch_and_process(prev_rates):
+    try:
+        data = fetch_hyperliquid_data()
+    except Exception as e:
+        print(f"Error fetching data from Hyperliquid API: {e}")
+        return None, None, prev_rates
 
-            # Extract fields
-            funding_str = ctx.get("funding", "0")
-            mark_px_str = ctx.get("markPx", "0")
-            open_interest_str = ctx.get("openInterest", "0")
-            day_ntl_vlm_str = ctx.get("dayNtlVlm", "0")
+    if not isinstance(data, list) or len(data) < 2:
+        print("Unexpected response structure from API.")
+        return None, None, prev_rates
 
+    universe = data[0].get("universe", [])
+    asset_ctxs = data[1]
+
+    valid_assets = []
+
+    for meta, ctx in zip(universe, asset_ctxs):
+        coin = meta.get("name")
+        funding_rate_str = ctx.get("funding")
+        mark_px_str = ctx.get("markPx")
+        open_interest_str = ctx.get("openInterest")
+        day_ntl_vlm_str = ctx.get("dayNtlVlm")
+
+        if (
+            coin
+            and funding_rate_str
+            and mark_px_str
+            and open_interest_str
+            and day_ntl_vlm_str
+        ):
             try:
-                hourly_funding = float(funding_str)
+                hourly_rate = float(funding_rate_str)
+                ann_funding = hourly_rate * 24 * 365 * 100
                 mark_px = float(mark_px_str)
                 open_interest = float(open_interest_str)
-                vol_24h = float(day_ntl_vlm_str)
-            except (ValueError, TypeError):
+                day_volume = float(day_ntl_vlm_str)
+
+                oi_usd = open_interest * mark_px
+
+                # Filters: >= $5M USD open interest and >= $1M 24h volume
+                if oi_usd >= 5_000_000 and day_volume >= 1_000_000:
+                    valid_assets.append(
+                        (coin, ann_funding, mark_px, oi_usd, day_volume)
+                    )
+            except ValueError:
                 continue
 
-            # Calculate metrics
-            ann_funding = hourly_funding * 24 * 365 * 100  # Percentage
-            oi_usd = open_interest * mark_px
-
-            # Apply filters
-            if oi_usd >= MIN_OI_USD and vol_24h >= MIN_VOL_24H:
-                current_rates[coin] = ann_funding
-
-                # Delta vs previous poll
-                delta_str = "N/A"
-                if coin in prev_rates:
-                    delta = ann_funding - prev_rates[coin]
-                    sign = "+" if delta >= 0 else ""
-                    delta_str = f"{sign}{delta:.2f}%"
-
-                current_display_data.append(
-                    {
-                        "coin": coin,
-                        "ann_funding": ann_funding,
-                        "delta_str": delta_str,
-                        "mark_px": mark_px,
-                        "oi_usd": oi_usd,
-                        "vol_24h": vol_24h,
-                    }
-                )
-
-                rows_to_insert.append(
-                    (
-                        timestamp_utc,
-                        coin,
-                        ann_funding,
-                        mark_px,
-                        oi_usd,
-                        vol_24h,
-                    )
-                )
-
-        # Batch insert into SQLite
-        if rows_to_insert:
-            conn = sqlite3.connect(DB_NAME)
-            cursor = conn.cursor()
-            cursor.executemany(
-                """
-                INSERT INTO funding_snapshots (timestamp_utc, coin, ann_funding, mark_px, oi_usd, vol_24h)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """,
-                rows_to_insert,
-            )
-            conn.commit()
-            conn.close()
-
-        # Print snapshot to terminal
-        print(f"\n--- Snapshot: {timestamp_utc} ---")
+    if not valid_assets:
         print(
-            f"{'COIN':<10} | {'ANN. FUNDING':<14} | {'DELTA':<10} | {'MARK PX':<12} | {'OI (USD)':<14} | {'24H VOL (USD)':<14}"
+            "No assets met the liquidity thresholds (OI >= $5M, Vol >= $1M)."
         )
-        print("-" * 84)
+        return None, None, prev_rates
 
-        # Sort by annualized funding descending
-        current_display_data.sort(
-            key=lambda x: x["ann_funding"], reverse=True
-        )
+    # Save snapshot to database using ISO-8601 Z string format
+    timestamp_str = (
+        datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S") + "Z"
+    )
+    save_snapshot(timestamp_str, valid_assets)
 
-        for item in current_display_data:
-            print(
-                f"{item['coin']:<10} | "
-                f"{item['ann_funding']:>12.2f}% | "
-                f"{item['delta_str']:>10} | "
-                f"{item['mark_px']:>12.4f} | "
-                f"${item['oi_usd']:>13,.0f} | "
-                f"${item['vol_24h']:>13,.0f}"
-            )
+    # Sort assets by annualized funding rate
+    valid_assets.sort(key=lambda x: x[1], reverse=True)
 
-        return current_rates
+    top_positive = valid_assets[:5]
+    top_negative = sorted(valid_assets, key=lambda x: x[1])[:5]
 
-    except Exception as e:
-        print(f"Error fetching/processing data: {e}")
-        return prev_rates
+    print(f"\n[{timestamp_str}] Live Perpetual Funding Rates (Filtered)")
+    print(f"Total matching assets: {len(valid_assets)}")
+
+    # Print top positive
+    next_prev_pos = print_table(
+        "Top 5 Highest Positive Annualized Funding Rates",
+        top_positive,
+        prev_rates,
+        is_positive=True,
+    )
+
+    # Print top negative
+    next_prev_neg = print_table(
+        "Top 5 Lowest Negative Annualized Funding Rates",
+        top_negative,
+        prev_rates,
+        is_positive=False,
+    )
+
+    # Combine next_prev dictionaries from both tables
+    next_prev_rates = prev_rates.copy()
+    if next_prev_pos:
+        next_prev_rates.update(next_prev_pos)
+    if next_prev_neg:
+        next_prev_rates.update(next_prev_neg)
+
+    return top_positive, top_negative, next_prev_rates
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Hyperliquid Funding Rate Scanner"
+        description="Hyperliquid Perpetual Funding Rate Monitor"
     )
     parser.add_argument(
-        "--once", action="store_true", help="Run a single scan and exit"
+        "--once", action="store_true", help="Run once and exit"
+    )
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=60,
+        help="Polling interval in seconds (default: 60)",
     )
     args = parser.parse_args()
 
-    init_db()
-    prev_rates = {}
+    prev_rates = init_db()
 
     if args.once:
-        process_schema_rates = process_snapshot(prev_rates)
+        fetch_and_process(prev_rates)
     else:
-        print("Starting continuous Hyperliquid funding scanner (60s loop)...")
+        print(
+            f"Starting Hyperliquid funding rate monitor (interval: {args.interval}s)... Press Ctrl+C to exit."
+        )
         try:
             while True:
-                prev_rates = process_snapshot(prev_rates)
-                time.sleep(60)
+                _, _, next_prev_rates = fetch_and_process(prev_rates)
+                if next_prev_rates:
+                    prev_rates = next_prev_rates
+                time.sleep(args.interval)
         except KeyboardInterrupt:
-            print("\nScanner stopped by user.")
+            print("\nExiting monitor. Goodbye!")
 
 
 if __name__ == "__main__":
