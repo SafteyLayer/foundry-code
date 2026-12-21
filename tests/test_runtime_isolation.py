@@ -1,5 +1,7 @@
+import json
 import os
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
@@ -260,6 +262,145 @@ class RuntimeIsolationTests(unittest.TestCase):
                 "meta-llama/llama-3.3-70b-instruct:free",
             ),
         )
+
+
+class ConversationContextTests(unittest.TestCase):
+    def _assistant(self):
+        with patch.dict(
+            os.environ, {"GEMINI_API_KEY": "gemini-test-key"}, clear=True
+        ):
+            assistant = main.CodingAssistant()
+        self.assertTrue(assistant.provider)
+        return assistant
+
+    def test_turn_pruning_preserves_active_system_and_user_request(self):
+        assistant = self._assistant()
+        assistant.messages = []
+        for number in range(7):
+            assistant.messages.extend([
+                {"role": "user", "content": f"old user {number}"},
+                {"role": "assistant", "content": f"old answer {number}"},
+            ])
+        assistant.messages.append({"role": "user", "content": "current request"})
+
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = json.dumps({
+            "choices": [{"message": {"content": "current answer"}}]
+        }).encode()
+        with (
+            patch.object(
+                main.urllib.request, "urlopen", return_value=response
+            ) as urlopen,
+            patch.object(main.CONSOLE, "print") as console_print,
+        ):
+            assistant.complete(is_code=False)
+
+        request = urlopen.call_args.args[0]
+        payload = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(payload["messages"][0], {
+            "role": "system", "content": main.SYSTEM_PROMPT
+        })
+        self.assertEqual(len(payload["messages"]), 12)
+        self.assertEqual(payload["messages"][-1], {
+            "role": "user", "content": "current request"
+        })
+        self.assertEqual(payload["messages"][1]["content"], "old user 2")
+        self.assertTrue(any(
+            "pruned 2 older turns" in str(args[0])
+            for args, _ in console_print.call_args_list
+        ))
+
+    def test_token_pruning_removes_oldest_completed_turns(self):
+        assistant = self._assistant()
+        assistant.messages = []
+        for number in range(3):
+            assistant.messages.extend([
+                {"role": "user", "content": f"user {number} " + "u" * 4000},
+                {"role": "assistant", "content": f"answer {number} " + "a" * 4000},
+            ])
+        assistant.messages.append({"role": "user", "content": "current"})
+
+        with patch.object(main.CONSOLE, "print"):
+            removed = assistant._prune_history()
+
+        self.assertEqual(removed, 1)
+        self.assertEqual(assistant._completed_turn_count(assistant.messages), 2)
+        self.assertEqual(assistant.messages[0]["content"][:7], "user 1 ")
+        self.assertEqual(assistant.messages[-1]["content"], "current")
+        self.assertLessEqual(
+            assistant._estimated_tokens(assistant.messages),
+            main.MAX_CONTEXT_TOKENS,
+        )
+
+    def test_code_response_is_compacted_only_in_history(self):
+        assistant = self._assistant()
+        code = "print('full response')\n" * 120
+        completion = main.Completion(
+            f"```python\n{code}```", "gemini", "model", None, None
+        )
+        with (
+            patch.object(assistant, "_request", return_value=completion),
+            patch.object(main.CONSOLE, "print"),
+            tempfile.TemporaryDirectory() as directory,
+        ):
+            live_completion = assistant.respond("write a program", is_code=True)
+            saved_script = Path(directory) / "saved.py"
+            with patch.object(main, "SCRIPT_PATH", saved_script):
+                main._save_code(main.extract_code(live_completion.text))
+                saved_content = saved_script.read_text(encoding="utf-8")
+
+        stored_response = assistant.messages[-1]["content"]
+        self.assertLessEqual(len(stored_response), main.MAX_HISTORY_CONTENT_CHARS)
+        self.assertTrue(stored_response.endswith(main.HISTORY_TRUNCATION_MARKER))
+        self.assertEqual(live_completion.text, f"```python\n{code}```")
+        self.assertEqual(saved_content, code)
+
+    def test_traceback_request_is_full_for_api_then_compacted_in_history(self):
+        assistant = self._assistant()
+        request_text = (
+            "Use the traceback below to fix this.\nCaptured stderr / traceback:\n"
+            + "failure detail " * 200
+        )
+        completion = main.Completion("```python\nprint('fixed')\n```", "gemini", "model", None, None)
+        seen_request = []
+
+        def capture_request(provider, model):
+            seen_request.append(assistant.messages[-1]["content"])
+            return completion
+
+        with (
+            patch.object(assistant, "_request", side_effect=capture_request),
+            patch.object(main.CONSOLE, "print"),
+        ):
+            assistant.respond(request_text, is_code=True)
+
+        self.assertEqual(seen_request, [request_text])
+        self.assertLessEqual(len(assistant.messages[0]["content"]), 1500)
+        self.assertTrue(
+            assistant.messages[0]["content"].endswith(
+                main.HISTORY_TRUNCATION_MARKER
+            )
+        )
+
+    def test_context_command_reports_limits_and_clear_resets_history(self):
+        with (
+            patch.dict(
+                os.environ, {"GEMINI_API_KEY": "gemini-test-key"}, clear=True
+            ),
+            patch.object(main.Prompt, "ask", side_effect=[
+                "/context", "/help", "/clear", "/exit"
+            ]),
+            patch.object(main.CONSOLE, "print") as console_print,
+        ):
+            self.assertEqual(main.main(), 0)
+
+        output = "\n".join(str(args[0]) for args, _ in console_print.call_args_list)
+        self.assertIn("/context", output)
+        self.assertIn("Retained completed turns: 0 / 6", output)
+        self.assertIn("Estimated history tokens: 0 / 6000", output)
+        self.assertIn("Conversation context cleared", output)
 
 
 if __name__ == "__main__":

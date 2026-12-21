@@ -57,6 +57,10 @@ SCRIPT_PATH = Path(__file__).resolve().with_name("workspace_script.py")
 REQUEST_TIMEOUT_SECONDS = 90
 SCRIPT_TIMEOUT_SECONDS = 120
 MAX_TRACEBACK_REPAIRS = 3
+MAX_CONTEXT_TURNS = 6
+MAX_CONTEXT_TOKENS = 6000
+MAX_HISTORY_CONTENT_CHARS = 1500
+HISTORY_TRUNCATION_MARKER = "... [truncated in history]"
 SCRIPT_ENV_ALLOWLIST = {
     "HOME",
     "LANG",
@@ -170,6 +174,11 @@ def _usage_count(usage: dict[str, Any], *keys: str) -> int | None:
     return None
 
 
+def _is_traceback_repair_request(text: str) -> bool:
+    lowered = text.lower()
+    return "captured stderr / traceback:" in lowered or "traceback below" in lowered
+
+
 class CodingAssistant:
     def __init__(self) -> None:
         self.keys = {
@@ -185,6 +194,64 @@ class CodingAssistant:
         self.total_input_tokens = 0
         self.total_output_tokens = 0
         self._last_request_is_code = False
+
+    @staticmethod
+    def _estimated_tokens(messages: list[dict[str, str]]) -> int:
+        return sum(max(1, len(message["content"]) // 4) for message in messages)
+
+    @staticmethod
+    def _completed_turn_count(messages: list[dict[str, str]]) -> int:
+        return sum(
+            1
+            for index in range(len(messages) - 1)
+            if messages[index]["role"] == "user"
+            and messages[index + 1]["role"] == "assistant"
+        )
+
+    @staticmethod
+    def _truncate_history_content(content: str) -> str:
+        if len(content) <= MAX_HISTORY_CONTENT_CHARS:
+            return content
+        prefix_length = MAX_HISTORY_CONTENT_CHARS - len(HISTORY_TRUNCATION_MARKER)
+        return content[:prefix_length] + HISTORY_TRUNCATION_MARKER
+
+    def _prune_history(self) -> int:
+        """Drop oldest completed pairs, keeping a pending user request intact."""
+        removed = 0
+        has_pending_request = bool(
+            self.messages and self.messages[-1]["role"] == "user"
+        )
+        while self.messages:
+            turns = self._completed_turn_count(self.messages)
+            turns_with_pending = turns + int(has_pending_request)
+            if (
+                turns_with_pending <= MAX_CONTEXT_TURNS
+                and self._estimated_tokens(self.messages) <= MAX_CONTEXT_TOKENS
+            ):
+                break
+            if (
+                len(self.messages) < 2
+                or self.messages[0]["role"] != "user"
+                or self.messages[1]["role"] != "assistant"
+            ):
+                break
+            del self.messages[:2]
+            removed += 1
+        if removed:
+            CONSOLE.print(
+                f"[warning]Context window pruned {removed} older "
+                f"turn{'s' if removed != 1 else ''}.[/warning]"
+            )
+        return removed
+
+    def show_context(self) -> None:
+        CONSOLE.print(
+            "Conversation context\n"
+            f"Retained completed turns: {self._completed_turn_count(self.messages)} "
+            f"/ {MAX_CONTEXT_TURNS}\n"
+            f"Estimated history tokens: {self._estimated_tokens(self.messages)} "
+            f"/ {MAX_CONTEXT_TOKENS}"
+        )
 
     def ensure_configured(self) -> None:
         if not self.keys:
@@ -328,6 +395,7 @@ class CodingAssistant:
                 continue
             tried.add((provider, model))
             try:
+                self._prune_history()
                 with CONSOLE.status(
                     f"Contacting {provider} ({model})…",
                     spinner="dots",
@@ -380,7 +448,13 @@ class CodingAssistant:
         except AssistantError:
             self.messages.pop()
             raise
-        self.messages.append({"role": "assistant", "content": completion.text})
+        if _is_traceback_repair_request(text):
+            self.messages[-1]["content"] = self._truncate_history_content(text)
+        assistant_content = (
+            self._truncate_history_content(completion.text)
+            if is_code else completion.text
+        )
+        self.messages.append({"role": "assistant", "content": assistant_content})
         return completion
 
     def clear_context(self) -> None:
@@ -570,7 +644,7 @@ def main() -> int:
         "API-backed Python coding assistant\n"
         f"Active model: [bold]{assistant.provider}:{assistant.model}[/bold]\n"
         "Free-tier models only; provider quotas and rate limits apply.\n"
-        "Commands: /model, /clear, /help, /exit",
+        "Commands: /model, /context, /clear, /help, /exit",
         title="Dolphin AI",
         border_style="cyan",
     ))
@@ -590,6 +664,9 @@ def main() -> int:
         if command == "/clear":
             assistant.clear_context()
             continue
+        if command == "/context":
+            assistant.show_context()
+            continue
         if command == "/model":
             try:
                 assistant.select_model(argument)
@@ -601,6 +678,7 @@ def main() -> int:
                 "Commands: [cyan]/model[/cyan] · "
                 "[cyan]/model provider:model-id[/cyan] · "
                 "[cyan]/code <prompt>[/cyan] forces code generation · "
+                "[cyan]/context[/cyan] shows retained history and limits · "
                 "[cyan]/clear[/cyan] · [cyan]/exit[/cyan]\n"
                 "Automatic code mode requires a programming keyword and an action "
                 "verb; other questions get conversational answers.\n"
