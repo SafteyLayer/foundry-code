@@ -1,127 +1,195 @@
+import argparse
+from datetime import datetime, timezone
 import json
+import sqlite3
+import time
 import urllib.request
 
+API_URL = "https://api.hyperliquid.xyz/info"
+DB_NAME = "hl_funding.db"
 
-def fetch_hyperliquid_data():
-    url = "https://api.hyperliquid.xyz/info"
-    payload = json.dumps({"type": "metaAndAssetCtxs"}).encode("utf-8")
+# Filters
+MIN_OI_USD = 5_000_000.0
+MIN_VOL_24H = 1_000_000.0
 
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0",
-        },
-        method="POST",
+
+def init_db():
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS funding_snapshots (
+            timestamp_utc TEXT,
+            coin TEXT,
+            ann_funding REAL,
+            mark_px REAL,
+            oi_usd REAL,
+            vol_24h REAL
+        )
+    """
     )
+    conn.commit()
+    conn.close()
 
-    with urllib.request.urlopen(req) as response:
+
+def fetch_data():
+    # Payload for metaAndAssetCtxs which contains asset contexts and metadata
+    payload = {"type": "metaAndAssetCtxs"}
+    req = urllib.request.Request(
+        API_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
-def format_currency(val):
-    if val >= 1_000_000_000:
-        return f"${val / 1_000_000_000:,.2f}B"
-    elif val >= 1_000_000:
-        return f"${val / 1_000_000:,.2f}M"
-    elif val >= 1_000:
-        return f"${val / 1_000:,.2f}K"
-    else:
-        return f"${val:,.2f}"
+def process_snapshot(prev_rates):
+    try:
+        data = fetch_data()
+        # The response is typically a list: [meta, [assetContexts...]]
+        if not isinstance(data, list) or len(data) < 2:
+            print("Unexpected API response structure.")
+            return prev_rates
 
+        meta = data[0]
+        asset_ctxs = data[1]
 
-def print_table(title, items, is_positive=True):
-    print(f"\n{title}")
-    print("-" * 95)
-    print(
-        f"{'Coin':<10} | {'Ann. Funding':<14} | {'Mark Price':<12} | {'Open Interest':<16} | {'24h Volume':<16}"
-    )
-    print("-" * 95)
+        universe = meta.get("universe", [])
 
-    if not items:
-        print(f"{'No matching assets found':<95}")
-        return
-
-    for coin, ann_rate, mark_px, oi_usd, vol_24h in items:
-        rate_str = f"{ann_rate:+6.2f}%" if is_positive else f"{ann_rate:6.2f}%"
-        price_str = f"${mark_px:,.4f}" if mark_px < 1 else f"${mark_px:,.2f}"
-        oi_str = format_currency(oi_usd)
-        vol_str = format_currency(vol_24h)
-
-        print(
-            f"{coin:<10} | {rate_str:<14} | {price_str:<12} | {oi_str:<16} | {vol_str:<16}"
+        timestamp_utc = (
+            datetime.now(timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
         )
+
+        rows_to_insert = []
+        current_display_data = []
+        current_rates = {}
+
+        for i, asset_info in enumerate(universe):
+            if i >= len(asset_ctxs):
+                break
+            coin = asset_info.get("name")
+            ctx = asset_ctxs[i]
+
+            # Extract fields
+            funding_str = ctx.get("funding", "0")
+            mark_px_str = ctx.get("markPx", "0")
+            open_interest_str = ctx.get("openInterest", "0")
+            day_ntl_vlm_str = ctx.get("dayNtlVlm", "0")
+
+            try:
+                hourly_funding = float(funding_str)
+                mark_px = float(mark_px_str)
+                open_interest = float(open_interest_str)
+                vol_24h = float(day_ntl_vlm_str)
+            except (ValueError, TypeError):
+                continue
+
+            # Calculate metrics
+            ann_funding = hourly_funding * 24 * 365 * 100  # Percentage
+            oi_usd = open_interest * mark_px
+
+            # Apply filters
+            if oi_usd >= MIN_OI_USD and vol_24h >= MIN_VOL_24H:
+                current_rates[coin] = ann_funding
+
+                # Delta vs previous poll
+                delta_str = "N/A"
+                if coin in prev_rates:
+                    delta = ann_funding - prev_rates[coin]
+                    sign = "+" if delta >= 0 else ""
+                    delta_str = f"{sign}{delta:.2f}%"
+
+                current_display_data.append(
+                    {
+                        "coin": coin,
+                        "ann_funding": ann_funding,
+                        "delta_str": delta_str,
+                        "mark_px": mark_px,
+                        "oi_usd": oi_usd,
+                        "vol_24h": vol_24h,
+                    }
+                )
+
+                rows_to_insert.append(
+                    (
+                        timestamp_utc,
+                        coin,
+                        ann_funding,
+                        mark_px,
+                        oi_usd,
+                        vol_24h,
+                    )
+                )
+
+        # Batch insert into SQLite
+        if rows_to_insert:
+            conn = sqlite3.connect(DB_NAME)
+            cursor = conn.cursor()
+            cursor.executemany(
+                """
+                INSERT INTO funding_snapshots (timestamp_utc, coin, ann_funding, mark_px, oi_usd, vol_24h)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """,
+                rows_to_insert,
+            )
+            conn.commit()
+            conn.close()
+
+        # Print snapshot to terminal
+        print(f"\n--- Snapshot: {timestamp_utc} ---")
+        print(
+            f"{'COIN':<10} | {'ANN. FUNDING':<14} | {'DELTA':<10} | {'MARK PX':<12} | {'OI (USD)':<14} | {'24H VOL (USD)':<14}"
+        )
+        print("-" * 84)
+
+        # Sort by annualized funding descending
+        current_display_data.sort(
+            key=lambda x: x["ann_funding"], reverse=True
+        )
+
+        for item in current_display_data:
+            print(
+                f"{item['coin']:<10} | "
+                f"{item['ann_funding']:>12.2f}% | "
+                f"{item['delta_str']:>10} | "
+                f"{item['mark_px']:>12.4f} | "
+                f"${item['oi_usd']:>13,.0f} | "
+                f"${item['vol_24h']:>13,.0f}"
+            )
+
+        return current_rates
+
+    except Exception as e:
+        print(f"Error fetching/processing data: {e}")
+        return prev_rates
 
 
 def main():
-    try:
-        data = fetch_hyperliquid_data()
-    except Exception as e:
-        print(f"Error fetching data from Hyperliquid API: {e}")
-        return
-
-    if not isinstance(data, list) or len(data) < 2:
-        print("Unexpected response structure from API.")
-        return
-
-    universe = data[0].get("universe", [])
-    asset_ctxs = data[1]
-
-    funding_data = []
-
-    for meta, ctx in zip(universe, asset_ctxs):
-        coin = meta.get("name")
-        funding_rate_str = ctx.get("funding")
-        mark_px_str = ctx.get("markPx")
-        open_interest_str = ctx.get("openInterest")
-        day_ntl_vlm_str = ctx.get("dayNtlVlm")
-
-        if all(
-            [
-                coin,
-                funding_rate_str,
-                mark_px_str,
-                open_interest_str,
-                day_ntl_vlm_str,
-            ]
-        ):
-            try:
-                hourly_rate = float(funding_rate_str)
-                annualized_rate = hourly_rate * 24 * 365 * 100
-
-                mark_px = float(mark_px_str)
-                open_interest = float(open_interest_str)
-                oi_usd = open_interest * mark_px
-                day_ntl_vlm = float(day_ntl_vlm_str)
-
-                # Apply filters: Open Interest >= $5M and 24h Volume >= $1M
-                if oi_usd >= 5_000_000 and day_ntl_vlm >= 1_000_000:
-                    funding_data.append(
-                        (coin, annualized_rate, mark_px, oi_usd, day_ntl_vlm)
-                    )
-            except ValueError:
-                continue
-
-    # Sort by annualized rate descending
-    funding_data.sort(key=lambda x: x[1], reverse=True)
-
-    top_positive = [item for item in funding_data if item[1] > 0][:5]
-    # To get lowest negative, look at the end of the sorted list (ascending) or reverse sort ascending negatives
-    negatives = [item for item in funding_data if item[1] < 0]
-    negatives.sort(key=lambda x: x[1])  # most negative first
-    top_negative = negatives[:5]
-
-    print_table(
-        "Top 5 Highest Positive Annualized Funding Rates (OI >= $5M, Vol >= $1M)",
-        top_positive,
-        is_positive=True,
+    parser = argparse.ArgumentParser(
+        description="Hyperliquid Funding Rate Scanner"
     )
-    print_table(
-        "Top 5 Lowest Negative Annualized Funding Rates (OI >= $5M, Vol >= $1M)",
-        top_negative,
-        is_positive=False,
+    parser.add_argument(
+        "--once", action="store_true", help="Run a single scan and exit"
     )
+    args = parser.parse_args()
+
+    init_db()
+    prev_rates = {}
+
+    if args.once:
+        process_schema_rates = process_snapshot(prev_rates)
+    else:
+        print("Starting continuous Hyperliquid funding scanner (60s loop)...")
+        try:
+            while True:
+                prev_rates = process_snapshot(prev_rates)
+                time.sleep(60)
+        except KeyboardInterrupt:
+            print("\nScanner stopped by user.")
 
 
 if __name__ == "__main__":
