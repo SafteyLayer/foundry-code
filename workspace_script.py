@@ -1,259 +1,253 @@
+#!/usr/bin/env python3
 import argparse
-import datetime
+concurrent_futures_available = True
+try:
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+except ImportError:
+    concurrent_futures_available = False
+
 import json
-import sqlite3
-import sys
-import time
+import os
+import re
 import urllib.request
+import urllib.error
 
-DB_FILE = "hl_funding.db"
+IGNORE_DIRS = {'.git', '__pycache__', '.venv', 'venv', 'node_modules', '.pythonlibs', '.cache', '.local', '.upm'}
+IGNORE_EXTS = {'.db', '.sqlite', '.sqlite3', '.png', '.jpg', '.jpeg', '.gif', '.pdf', '.zip', '.tar', '.gz'}
+MAX_FILE_SIZE = 250_000
 
+PATTERNS = [
+    {
+        "name": "Google API Key",
+        "regex": re.compile(r'\bAIza[0-9A-Za-z\-_]{35}\b'),
+        "severity": "CRITICAL"
+    },
+    {
+        "name": "OpenAI API Key",
+        "regex": re.compile(r'\bsk-[a-zA-Z0-9]{20,}\b'),
+        "severity": "CRITICAL"
+    },
+    {
+        "name": "GitHub Personal Access Token",
+        "regex": re.compile(r'\bghp_[a-zA-Z0-9]{36}\b'),
+        "severity": "CRITICAL"
+    },
+    {
+        "name": "AWS Access Key ID",
+        "regex": re.compile(r'\bAKIA[0-9A-Z]{16}\b'),
+        "severity": "CRITICAL"
+    },
+    {
+        "name": "Ethereum Private Key",
+        "regex": re.compile(r'\b0x[a-fA-F0-9]{64}\b'),
+        "severity": "CRITICAL"
+    },
+    {
+        "name": "Generic Bearer Token",
+        "regex": re.compile(r'bearer\s+[a-zA-Z0-9_\-\.]{20,}', re.IGNORECASE),
+        "severity": "HIGH"
+    },
+    {
+        "name": "Hardcoded Password / Secret Assignment",
+        "regex": re.compile(r'(?:password|passwd|pwd|secret|api[_-]?key)\s*[:=]\s*["\'][^"\']{4,}"\b', re.IGNORECASE),
+        "severity": "HIGH"
+    },
+    {
+        "name": "Unsafe Python Eval",
+        "regex": re.compile(r'\beval\s*\('),
+        "severity": "MEDIUM"
+    },
+    {
+        "name": "Unsafe Python Exec",
+        "regex": re.compile(r'\bexec\s*\('),
+        "severity": "MEDIUM"
+    },
+    {
+        "name": "Unsafe Pickle Loads",
+        "regex": re.compile(r'\bpickle\.loads?\s*\('),
+        "severity": "HIGH"
+    },
+    {
+        "name": "Subprocess Shell True",
+        "regex": re.compile(r'shell\s*=\s*True\b'),
+        "severity": "MEDIUM"
+    }
+]
 
-def fetch_hyperliquid_data():
-    url = "https://api.hyperliquid.xyz/info"
-    payload = json.dumps({"type": "metaAndAssetCtxs"}).encode("utf-8")
+SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0",
-        },
-        method="POST",
-    )
+def mask_secret(matched_text: str) -> str:
+    if len(matched_text) <= 4:
+        return "****"
+    return matched_text[:4] + "***"
 
-    with urllib.request.urlopen(req) as response:
-        return json.loads(response.read().decode("utf-8"))
+def scan_content(content: str, source_name: str) -> list:
+    findings = []
+    lines = content.splitlines()
+    for line_idx, line in enumerate(lines, start=1):
+        for pattern in PATTERNS:
+            for match in pattern["regex"].finditer(line):
+                full_match = match.group(0)
+                masked = mask_secret(full_match)
+                findings.append({
+                    "severity": pattern["severity"],
+                    "issue": pattern["name"],
+                    "file": source_name,
+                    "line": line_idx,
+                    "match": masked
+                })
+    return findings
 
+def should_ignore_dir(dirname: str) -> bool:
+    if dirname in IGNORE_DIRS:
+        return True
+    if dirname.startswith('.'):
+        return True
+    return False
 
-def init_db():
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        CREATE TABLE IF NOT EXISTS funding_snapshots (
-            timestamp_utc TEXT,
-            coin TEXT,
-            ann_funding REAL,
-            mark_px REAL,
-            oi_usd REAL,
-            vol_24h REAL,
-            PRIMARY KEY (timestamp_utc, coin)
-        )
-    """
-    )
-    conn.commit()
-
-    # Pre-populate prev_rates from the most recent timestamp in the database
-    cursor.execute(
-        """
-        SELECT coin, ann_funding 
-        FROM funding_snapshots 
-        WHERE timestamp_utc = (SELECT MAX(timestamp_utc) FROM funding_snapshots)
-    """
-    )
-    prev_rates = {row[0]: row[1] for row in cursor.fetchall()}
-
-    conn.close()
-    return prev_rates
-
-
-def save_snapshot(timestamp_str, valid_assets):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-
-    for coin, ann_rate, mark_px, oi_usd, vol_24h in valid_assets:
-        cursor.execute(
-            """
-            INSERT INTO funding_snapshots (timestamp_utc, coin, ann_funding, mark_px, oi_usd, vol_24h)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """,
-            (timestamp_str, coin, ann_rate, mark_px, oi_usd, vol_24h),
-        )
-
-    conn.commit()
-    conn.close()
-
-
-def format_currency(val):
-    if val >= 1_000_000_000:
-        return f"${val / 1_000_000_000:,.2f}B"
-    elif val >= 1_000_000:
-        return f"${val / 1_000_000:,.2f}M"
-    elif val >= 1_000:
-        return f"${val / 1_000:,.2f}K"
-    else:
-        return f"${val:,.2f}"
-
-
-def print_table(title, items, prev_rates, is_positive=True):
-    print(f"\n{title}")
-    print("-" * 115)
-    print(
-        f"{'Coin':<10} | {'Ann. Funding':<14} | {'Delta':<10} | {'Mark Price':<12} | {'Open Interest':<16} | {'24h Volume':<16}"
-    )
-    print("-" * 115)
-
-    if not items:
-        print(f"{'No matching assets found':<115}")
-        return
-
-    next_prev_rates = {}
-    for coin, ann_rate, mark_px, oi_usd, vol_24h in items:
-        next_prev_rates[coin] = ann_rate
-        rate_str = f"{ann_rate:+6.2f}%" if is_positive else f"{ann_rate:6.2f}%"
-
-        # Calculate delta from previous rate
-        if coin in prev_rates:
-            delta = ann_rate - prev_rates[coin]
-            delta_str = f"{delta:+6.2f}%"
-        else:
-            delta_str = f"{'--':<7}"
-
-        price_str = f"${mark_px:,.4f}" if mark_px < 1 else f"${mark_px:,.2f}"
-        oi_str = format_currency(oi_usd)
-        vol_str = format_currency(vol_24h)
-
-        print(
-            f"{coin:<10} | {rate_str:<14} | {delta_str:<10} | {price_str:<12} | {oi_str:<16} | {vol_str:<16}"
-        )
-    print("-" * 115)
-    return next_prev_rates
-
-
-def fetch_and_process(prev_rates, top_n=5):
-    try:
-        data = fetch_hyperliquid_data()
-    except Exception as e:
-        print(f"Error fetching data from Hyperliquid API: {e}")
-        return None, None, prev_rates
-
-    if not isinstance(data, list) or len(data) < 2:
-        print("Unexpected response structure from API.")
-        return None, None, prev_rates
-
-    universe = data[0].get("universe", [])
-    asset_ctxs = data[1]
-
-    valid_assets = []
-
-    for meta, ctx in zip(universe, asset_ctxs):
-        coin = meta.get("name")
-        funding_rate_str = ctx.get("funding")
-        mark_px_str = ctx.get("markPx")
-        open_interest_str = ctx.get("openInterest")
-        day_ntl_vlm_str = ctx.get("dayNtlVlm")
-
-        if (
-            coin
-            and funding_rate_str
-            and mark_px_str
-            and open_interest_str
-            and day_ntl_vlm_str
-        ):
-            try:
-                hourly_rate = float(funding_rate_str)
-                ann_funding = hourly_rate * 24 * 365 * 100
-                mark_px = float(mark_px_str)
-                open_interest = float(open_interest_str)
-                day_volume = float(day_ntl_vlm_str)
-
-                oi_usd = open_interest * mark_px
-
-                # Filters: >= $5M USD open interest and >= $1M 24h volume
-                if oi_usd >= 5_000_000 and day_volume >= 1_000_000:
-                    valid_assets.append(
-                        (coin, ann_funding, mark_px, oi_usd, day_volume)
-                    )
-            except ValueError:
+def audit_local(path: str) -> list:
+    findings = []
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if not should_ignore_dir(d)]
+        
+        for file in files:
+            ext = os.path.splitext(file)[1].lower()
+            if ext in IGNORE_EXTS:
                 continue
+            
+            file_path = os.path.join(root, file)
+            try:
+                if os.path.getsize(file_path) > MAX_FILE_SIZE:
+                    continue
+                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                    content = f.read()
+                findings.extend(scan_content(content, file_path))
+            except Exception:
+                continue
+    return findings
 
-    if not valid_assets:
-        print(
-            "No assets met the liquidity thresholds (OI >= $5M, Vol >= $1M)."
-        )
-        return None, None, prev_rates
+def fetch_file_content(owner: str, repo: str, filepath: str) -> str:
+    url = f"https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{filepath}"
+    req = urllib.request.Request(url, headers={"User-Agent": "SecurityAuditorCLI"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as response:
+            return response.read().decode('utf-8', errors='ignore')
+    except Exception:
+        return ""
 
-    # Save snapshot to database using ISO-8601 Z string format
-    timestamp_str = (
-        datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S") + "Z"
-    )
-    save_snapshot(timestamp_str, valid_assets)
+def audit_github(repo_slug: str) -> list:
+    parts = repo_slug.split('/')
+    if len(parts) != 2:
+        print(f"Error: Invalid repo format '{repo_slug}'. Expected owner/name.")
+        return []
+    
+    owner, repo = parts
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/git/trees/HEAD?recursive=1"
+    req = urllib.request.Request(api_url, headers={
+        "User-Agent": "SecurityAuditorCLI",
+        "Accept": "application/vnd.github+json"
+    })
+    
+    try:
+        with urllib.request.urlopen(req, timeout=15) as response:
+            data = json.loads(response.read().decode('utf-8'))
+    except Exception as e:
+        print(f"Error connecting to GitHub API: {e}")
+        return []
+    
+    tree = data.get("tree", [])
+    files_to_fetch = []
+    
+    for item in tree:
+        if item.get("type") != "blob":
+            continue
+        filepath = item.get("path", "")
+        
+        # Check path parts against ignored directories
+        path_parts = filepath.split('/')
+        ignored = False
+        for part in path_parts[:-1]:
+            if should_ignore_dir(part):
+                ignored = True
+                break
+        if ignored:
+            continue
+        
+        filename = path_parts[-1]
+        ext = os.path.splitext(filename)[1].lower()
+        if ext in IGNORE_EXTS:
+            continue
+            
+        size = item.get("size", 0)
+        if isinstance(size, int) and size > MAX_FILE_SIZE:
+            continue
+            
+        files_to_fetch.append(filepath)
+    
+    findings = []
+    
+    def process_file(fp):
+        content = fetch_file_content(owner, repo, fp)
+        if content:
+            return scan_content(content, fp)
+        return []
 
-    # Sort assets by annualized funding rate
-    valid_assets.sort(key=lambda x: x[1], reverse=True)
-
-    top_positive = valid_assets[:top_n]
-    top_negative = sorted(valid_assets, key=lambda x: x[1])[:top_n]
-
-    print(f"\n[{timestamp_str}] Live Perpetual Funding Rates (Filtered)")
-    print(f"Total matching assets: {len(valid_assets)}")
-
-    # Print top positive
-    next_prev_pos = print_table(
-        f"Top {top_n} Highest Positive Annualized Funding Rates",
-        top_positive,
-        prev_rates,
-        is_positive=True,
-    )
-
-    # Print top negative
-    next_prev_neg = print_table(
-        f"Top {top_n} Lowest Negative Annualized Funding Rates",
-        top_negative,
-        prev_rates,
-        is_positive=False,
-    )
-
-    # Combine next_prev dictionaries from both tables
-    next_prev_rates = prev_rates.copy()
-    if next_prev_pos:
-        next_prev_rates.update(next_prev_pos)
-    if next_prev_neg:
-        next_prev_rates.update(next_prev_neg)
-
-    return top_positive, top_negative, next_prev_rates
-
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = {executor.submit(process_file, fp): fp for fp in files_to_fetch}
+        for future in as_completed(futures):
+            try:
+                res = future.result()
+                if res:
+                    findings.extend(res)
+            except Exception:
+                pass
+                
+    return findings
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Hyperliquid Perpetual Funding Rate Monitor"
-    )
-    parser.add_argument(
-        "--once", action="store_true", help="Run once and exit"
-    )
-    parser.add_argument(
-        "--interval",
-        type=int,
-        default=60,
-        help="Polling interval in seconds (default: 60)",
-    )
-    parser.add_argument(
-        "--top",
-        type=int,
-        default=5,
-        help="Limit how many positive and negative rows are printed (default: 5)",
-    )
+    parser = argparse.ArgumentParser(description="Zero-dependency Python CLI security auditor.")
+    parser.add_argument("--path", default=".", help="Local directory path to scan (default: current directory)")
+    parser.add_argument("--repo", help="Public GitHub repository in owner/name format to scan")
+    
     args = parser.parse_args()
-
-    prev_rates = init_db()
-
-    if args.once:
-        fetch_and_process(prev_rates, top_n=args.top)
+    
+    if args.repo:
+        print(f"Auditing GitHub repository: {args.repo} ...")
+        findings = audit_github(args.repo)
     else:
-        print(
-            f"Starting Hyperliquid funding rate monitor (interval: {args.interval}s, top: {args.top})... Press Ctrl+C to exit."
-        )
-        try:
-            while True:
-                _, _, next_prev_rates = fetch_and_process(prev_rates, top_n=args.top)
-                if next_prev_rates:
-                    prev_rates = next_prev_rates
-                time.sleep(args.interval)
-        except KeyboardInterrupt:
-            print("\nExiting monitor. Goodbye!")
-
+        print(f"Auditing local path: {args.path} ...")
+        findings = audit_local(args.path)
+        
+    findings.sort(key=lambda x: (SEVERITY_ORDER.get(x["severity"], 99), x["file"], x["line"]))
+    
+    print("\n" + "="*85)
+    print(f"{'SEVERITY':<10} | {'ISSUE':<35} | {'LOCATION':<25} | {'MATCH':<12}")
+    print("="*85)
+    
+    if not findings:
+        print("No security issues found!")
+    else:
+        for f in findings:
+            location = f"{f['file']}:{f['line']}"
+            if len(location) > 25:
+                location = "..." + location[-22:]
+            issue = f["issue"]
+            if len(issue) > 35:
+                issue = issue[:32] + "..."
+            print(f"{f['severity']:<10} | {issue:<35} | {location:<25} | {f['match']:<12}")
+            
+    print("="*85)
+    
+    severity_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    for f in findings:
+        sev = f["severity"]
+        if sev in severity_counts:
+            severity_counts[sev] += 1
+            
+    summary_parts = [f"{sev}: {count}" for sev, count in severity_counts.items() if count > 0]
+    summary_str = ", ".join(summary_parts) if summary_parts else "None"
+    print(f"Summary total findings: {len(findings)} ({summary_str})")
+    print("="*85)
 
 if __name__ == "__main__":
     main()
