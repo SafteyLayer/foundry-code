@@ -62,6 +62,7 @@ MAX_TRACEBACK_REPAIRS = 3
 MAX_CONTEXT_TURNS = 6
 MAX_CONTEXT_TOKENS = 6000
 MAX_HISTORY_CONTENT_CHARS = 1500
+MAX_LOAD_CHARS = 25_000
 HISTORY_TRUNCATION_MARKER = "... [truncated in history]"
 SCRIPT_ENV_ALLOWLIST = {
     "HOME",
@@ -196,6 +197,7 @@ class CodingAssistant:
         self.total_input_tokens = 0
         self.total_output_tokens = 0
         self._last_request_is_code = False
+        self.loaded_script_context: tuple[str, str] | None = None
 
     @staticmethod
     def _estimated_tokens(messages: list[dict[str, str]]) -> int:
@@ -444,12 +446,21 @@ class CodingAssistant:
         )
 
     def respond(self, text: str, *, is_code: bool) -> Completion:
+        if is_code and self.loaded_script_context:
+            filename, source = self.loaded_script_context
+            text = (
+                f"{text}\n\n"
+                f"Current working script loaded from {filename}:\n"
+                f"```python\n{source}```"
+            )
         self.messages.append({"role": "user", "content": text})
         try:
             completion = self.complete(is_code=is_code)
         except AssistantError:
             self.messages.pop()
             raise
+        if is_code:
+            self.loaded_script_context = None
         if _is_traceback_repair_request(text):
             self.messages[-1]["content"] = self._truncate_history_content(text)
         assistant_content = (
@@ -539,6 +550,96 @@ def _resolve_save_target(filename: str) -> Path:
     return Path(target)
 
 
+def _resolve_load_target(filename: str) -> Path:
+    filename = filename.strip()
+    if not filename:
+        raise AssistantError("Usage: /load <filename>")
+    if "\0" in filename:
+        raise AssistantError("The filename contains an invalid null character.")
+    if ".." in Path(filename).parts:
+        raise AssistantError("Path traversal using `..` is not allowed.")
+
+    workspace = os.path.abspath(WORKSPACE_DIR)
+
+    def resolve_candidate(value: str) -> Path:
+        target = os.path.abspath(
+            value if os.path.isabs(value) else os.path.join(workspace, value)
+        )
+        try:
+            if os.path.commonpath((workspace, target)) != workspace:
+                raise AssistantError("Load targets must stay inside the workspace.")
+        except ValueError:
+            raise AssistantError("Load targets must stay inside the workspace.") from None
+
+        real_workspace = os.path.realpath(workspace)
+        real_target = os.path.realpath(target)
+        try:
+            if os.path.commonpath((real_workspace, real_target)) != real_workspace:
+                raise AssistantError("Load targets must resolve inside the workspace.")
+        except ValueError:
+            raise AssistantError(
+                "Load targets must resolve inside the workspace."
+            ) from None
+        return Path(target)
+
+    exact_target = resolve_candidate(filename)
+    if exact_target.exists():
+        target = exact_target
+    else:
+        fallback_name = (
+            filename if filename.lower().endswith(".py") else f"{filename}.py"
+        )
+        target = resolve_candidate(fallback_name)
+        if not target.exists():
+            raise AssistantError(
+                f"Could not find {os.path.relpath(exact_target, workspace)} "
+                "or its `.py` version."
+            )
+
+    if target.suffix.lower() != ".py":
+        raise AssistantError("Only Python files can be loaded.")
+    if target.is_dir():
+        raise AssistantError("The load target is a directory, not a file.")
+    if not target.is_file():
+        raise AssistantError("The load target is not a regular file.")
+    return target
+
+
+def _load_script(assistant: CodingAssistant, filename: str) -> None:
+    target = _resolve_load_target(filename)
+    try:
+        contents = target.read_bytes()
+        source = contents.decode("utf-8")
+    except UnicodeDecodeError:
+        raise AssistantError("The load target is not valid UTF-8 Python text.") from None
+    except OSError as error:
+        raise AssistantError(f"Could not read the load target: {error}") from None
+
+    if len(source) > MAX_LOAD_CHARS:
+        raise AssistantError(
+            f"Warning: the file contains {len(source):,} characters, exceeding the "
+            f"{MAX_LOAD_CHARS:,}-character load limit. Nothing was loaded."
+        )
+
+    try:
+        SCRIPT_PATH.write_bytes(contents)
+    except OSError as error:
+        raise AssistantError(
+            f"Could not hydrate {SCRIPT_PATH.name}: {error}"
+        ) from None
+
+    relative_name = os.path.relpath(target, WORKSPACE_DIR)
+    assistant.loaded_script_context = (relative_name, source)
+    CONSOLE.print(Panel(
+        Text(
+            f"Loaded {relative_name}\n"
+            f"{len(source.splitlines()):,} lines · {len(contents):,} bytes"
+        ),
+        title="Workspace script loaded",
+        border_style="green",
+    ))
+
+
 def _save_working_script(filename: str) -> None:
     try:
         contents = SCRIPT_PATH.read_bytes()
@@ -572,8 +673,30 @@ def _save_working_script(filename: str) -> None:
             ))
             return
 
+    backup_path: Path | None = None
     try:
         if target.exists():
+            previous_contents = target.read_bytes()
+            backup_path = Path(f"{target}.bak")
+            real_workspace = os.path.realpath(WORKSPACE_DIR)
+            real_backup = os.path.realpath(backup_path)
+            try:
+                if (
+                    os.path.commonpath((real_workspace, real_backup))
+                    != real_workspace
+                ):
+                    raise AssistantError(
+                        "The backup path must resolve inside the workspace."
+                    )
+            except ValueError:
+                raise AssistantError(
+                    "The backup path must resolve inside the workspace."
+                ) from None
+            if backup_path.is_symlink():
+                raise AssistantError("The backup path cannot be a symbolic link.")
+            if backup_path.exists() and not backup_path.is_file():
+                raise AssistantError("The backup path is not a regular file.")
+            backup_path.write_bytes(previous_contents)
             target.write_bytes(contents)
         else:
             # Exclusive creation prevents silently replacing a file created
@@ -589,10 +712,16 @@ def _save_working_script(filename: str) -> None:
         raise AssistantError(f"Could not save {relative_name}: {error}") from None
 
     line_count = len(contents.splitlines())
+    backup_line = (
+        f"\nPrevious contents backed up to "
+        f"{os.path.relpath(backup_path, WORKSPACE_DIR)}"
+        if backup_path is not None else ""
+    )
     CONSOLE.print(Panel(
         Text(
             f"Saved {relative_name}\n"
             f"{len(contents):,} bytes · {line_count:,} lines"
+            f"{backup_line}"
         ),
         title="Project file saved",
         border_style="green",
@@ -764,7 +893,8 @@ def main() -> int:
         "API-backed Python coding assistant\n"
         f"Active model: [bold]{assistant.provider}:{assistant.model}[/bold]\n"
         "Free-tier models only; provider quotas and rate limits apply.\n"
-        "Commands: /code <prompt>, /save <filename>, /model, /context, "
+        "Commands: /code <prompt>, /load <filename>, /save <filename>, "
+        "/model, /context, "
         "/clear, /help, /exit",
         title="Dolphin AI",
         border_style="cyan",
@@ -805,11 +935,23 @@ def main() -> int:
                     border_style="error",
                 ))
             continue
+        if command == "/load":
+            try:
+                _load_script(assistant, argument)
+            except AssistantError as error:
+                CONSOLE.print(Panel(
+                    redact_sensitive_output(str(error)),
+                    title="Load failed",
+                    border_style="error",
+                ))
+            continue
         if command == "/help":
             CONSOLE.print(
                 "Commands: [cyan]/model[/cyan] · "
                 "[cyan]/model provider:model-id[/cyan] · "
                 "[cyan]/code <prompt>[/cyan] forces code generation · "
+                "[cyan]/load <filename>[/cyan] loads a workspace Python file as "
+                "the working script and context for the next code request · "
                 "[cyan]/save <filename>[/cyan] copies workspace_script.py into "
                 "the project (adds .py when missing; asks before overwrite) · "
                 "[cyan]/context[/cyan] shows retained history and limits · "

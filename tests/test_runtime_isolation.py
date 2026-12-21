@@ -10,6 +10,128 @@ import main
 
 
 class RuntimeIsolationTests(unittest.TestCase):
+    def test_load_rejects_traversal_and_targets_outside_workspace(self):
+        with tempfile.TemporaryDirectory() as temporary_root:
+            root = Path(temporary_root)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            outside = root / "outside.py"
+            outside.write_text("print('outside')\n", encoding="utf-8")
+            (workspace / "linked.py").symlink_to(outside)
+            with patch.object(main, "WORKSPACE_DIR", str(workspace)):
+                for filename in ("../outside.py", str(outside)):
+                    with self.subTest(filename=filename):
+                        with self.assertRaises(main.AssistantError):
+                            main._resolve_load_target(filename)
+                with self.assertRaises(main.AssistantError):
+                    main._resolve_load_target("linked.py")
+
+    def test_load_prefers_exact_file_then_falls_back_to_python_suffix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            exact = root / "script.py"
+            exact.write_text("print('exact')\n", encoding="utf-8")
+            (root / "script.py.py").write_text("print('fallback')\n", encoding="utf-8")
+            fallback = root / "other.py"
+            fallback.write_text("print('loaded')\n", encoding="utf-8")
+            with patch.object(main, "WORKSPACE_DIR", directory):
+                self.assertEqual(main._resolve_load_target("script.py"), exact)
+                self.assertEqual(main._resolve_load_target("other"), fallback)
+
+    def test_load_hydrates_script_and_next_code_request_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = "print('loaded source')\n"
+            (root / "existing.py").write_text(source, encoding="utf-8")
+            active_script = root / "workspace_script.py"
+            with (
+                patch.object(main, "WORKSPACE_DIR", directory),
+                patch.object(main, "SCRIPT_PATH", active_script),
+                patch.dict(os.environ, {"GEMINI_API_KEY": "gemini-test-key"}, clear=True),
+                patch.object(main.CONSOLE, "print") as console_print,
+            ):
+                assistant = main.CodingAssistant()
+                main._load_script(assistant, "existing")
+                completion = main.Completion(
+                    "```python\nprint('updated')\n```", "gemini", "model", None, None
+                )
+                with patch.object(assistant, "complete", return_value=completion):
+                    assistant.respond("Add a message", is_code=True)
+
+            self.assertEqual(active_script.read_text(encoding="utf-8"), source)
+            self.assertIn("existing.py", assistant.messages[0]["content"])
+            self.assertIn(source, assistant.messages[0]["content"])
+            self.assertIsNone(assistant.loaded_script_context)
+            panels = [
+                args[0] for args, _ in console_print.call_args_list
+                if args and isinstance(args[0], main.Panel)
+            ]
+            self.assertTrue(any(
+                "existing.py" in str(panel.renderable)
+                and "1 lines" in str(panel.renderable)
+                and f"{len(source.encode()):,} bytes" in str(panel.renderable)
+                for panel in panels
+            ))
+
+    def test_load_rejects_oversized_file_without_changing_active_script(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "large.py").write_text("x" * (main.MAX_LOAD_CHARS + 1), encoding="utf-8")
+            active_script = root / "workspace_script.py"
+            active_script.write_text("keep this\n", encoding="utf-8")
+            with (
+                patch.object(main, "WORKSPACE_DIR", directory),
+                patch.object(main, "SCRIPT_PATH", active_script),
+            ):
+                assistant = main.CodingAssistant()
+                with self.assertRaisesRegex(main.AssistantError, "25,000-character"):
+                    main._load_script(assistant, "large.py")
+
+            self.assertEqual(active_script.read_text(encoding="utf-8"), "keep this\n")
+            self.assertIsNone(assistant.loaded_script_context)
+
+    def test_confirmed_save_overwrite_backs_up_previous_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            active_script = root / "workspace_script.py"
+            active_script.write_bytes(b"new bytes\n")
+            target = root / "project.py"
+            target.write_bytes(b"\xffold bytes\r\n")
+            with (
+                patch.object(main, "WORKSPACE_DIR", directory),
+                patch.object(main, "SCRIPT_PATH", active_script),
+                patch.object(main.Confirm, "ask", return_value=True),
+                patch.object(main.CONSOLE, "print") as console_print,
+            ):
+                main._save_working_script("project")
+
+            self.assertEqual(target.read_bytes(), b"new bytes\n")
+            self.assertEqual(Path(f"{target}.bak").read_bytes(), b"\xffold bytes\r\n")
+            self.assertIn(
+                "project.py.bak",
+                str(console_print.call_args.args[0].renderable),
+            )
+
+    def test_declined_save_overwrite_leaves_target_and_backup_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            active_script = root / "workspace_script.py"
+            active_script.write_bytes(b"new bytes\n")
+            target = root / "project.py"
+            target.write_bytes(b"old bytes\n")
+            backup = Path(f"{target}.bak")
+            backup.write_bytes(b"existing backup\n")
+            with (
+                patch.object(main, "WORKSPACE_DIR", directory),
+                patch.object(main, "SCRIPT_PATH", active_script),
+                patch.object(main.Confirm, "ask", return_value=False),
+                patch.object(main.CONSOLE, "print"),
+            ):
+                main._save_working_script("project")
+
+            self.assertEqual(target.read_bytes(), b"old bytes\n")
+            self.assertEqual(backup.read_bytes(), b"existing backup\n")
+
     def test_script_receives_only_the_five_approved_environment_values(self):
         parent_environment = {
             "PATH": "/usr/bin",
@@ -398,6 +520,7 @@ class ConversationContextTests(unittest.TestCase):
 
         output = "\n".join(str(args[0]) for args, _ in console_print.call_args_list)
         self.assertIn("/context", output)
+        self.assertIn("/load <filename>", output)
         self.assertIn("Retained completed turns: 0 / 6", output)
         self.assertIn("Estimated history tokens: 0 / 6000", output)
         self.assertIn("Conversation context cleared", output)
