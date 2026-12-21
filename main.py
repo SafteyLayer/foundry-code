@@ -15,8 +15,9 @@ from typing import Any
 
 from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
+from rich.text import Text
 from rich.theme import Theme
 
 
@@ -53,6 +54,7 @@ CODE_ACTION_RE = re.compile(
     re.I,
 )
 FORCE_CODE_RE = re.compile(r"^/code(?:\s+|$)", re.I)
+WORKSPACE_DIR = os.path.abspath(Path(__file__).resolve().parent)
 SCRIPT_PATH = Path(__file__).resolve().with_name("workspace_script.py")
 REQUEST_TIMEOUT_SECONDS = 90
 SCRIPT_TIMEOUT_SECONDS = 120
@@ -479,6 +481,124 @@ def _save_code(code: str) -> None:
         raise AssistantError(f"Could not save {SCRIPT_PATH.name}: {error}") from None
 
 
+def _resolve_save_target(filename: str) -> Path:
+    filename = filename.strip()
+    if not filename:
+        raise AssistantError("Usage: /save <filename>")
+    if "\0" in filename:
+        raise AssistantError("The filename contains an invalid null character.")
+    if ".." in Path(filename).parts:
+        raise AssistantError("Path traversal using `..` is not allowed.")
+
+    workspace = os.path.abspath(WORKSPACE_DIR)
+    protected_names = ("main.py", "pyproject.toml", ".replit")
+    protected_paths = {
+        os.path.abspath(os.path.join(workspace, name))
+        for name in protected_names
+    }
+    protected_real_paths = {os.path.realpath(path) for path in protected_paths}
+    original_target = os.path.abspath(
+        filename if os.path.isabs(filename) else os.path.join(workspace, filename)
+    )
+    if (
+        original_target in protected_paths
+        or os.path.realpath(original_target) in protected_real_paths
+    ):
+        raise AssistantError(
+            f"Refusing to overwrite a protected CLI file: "
+            f"{os.path.basename(original_target)}."
+        )
+
+    if not os.path.splitext(os.path.basename(filename))[1]:
+        filename += ".py"
+
+    target = os.path.abspath(
+        filename if os.path.isabs(filename) else os.path.join(workspace, filename)
+    )
+    try:
+        if os.path.commonpath((workspace, target)) != workspace:
+            raise AssistantError("Save targets must stay inside the workspace.")
+    except ValueError:
+        raise AssistantError("Save targets must stay inside the workspace.") from None
+
+    # realpath also blocks an in-workspace symlink that points outside the project.
+    real_workspace = os.path.realpath(workspace)
+    real_target = os.path.realpath(target)
+    try:
+        if os.path.commonpath((real_workspace, real_target)) != real_workspace:
+            raise AssistantError("Save targets must resolve inside the workspace.")
+    except ValueError:
+        raise AssistantError("Save targets must resolve inside the workspace.") from None
+
+    if target in protected_paths or real_target in protected_real_paths:
+        raise AssistantError(
+            f"Refusing to overwrite a protected CLI file: "
+            f"{os.path.basename(target)}."
+        )
+
+    return Path(target)
+
+
+def _save_working_script(filename: str) -> None:
+    try:
+        contents = SCRIPT_PATH.read_bytes()
+    except OSError as error:
+        raise AssistantError(
+            f"Could not read {SCRIPT_PATH.name}: {error}"
+        ) from None
+    if not contents:
+        raise AssistantError(
+            f"{SCRIPT_PATH.name} is empty. Generate working code before saving it."
+        )
+
+    target = _resolve_save_target(filename)
+    if not target.parent.is_dir():
+        raise AssistantError(
+            f"Target directory does not exist: "
+            f"{os.path.relpath(target.parent, WORKSPACE_DIR)}"
+        )
+    if target.is_dir():
+        raise AssistantError("The save target is a directory, not a file.")
+    if target.exists() and not target.is_file():
+        raise AssistantError("The save target is not a regular file.")
+
+    relative_name = os.path.relpath(target, WORKSPACE_DIR)
+    if target.exists():
+        if not Confirm.ask(f"Overwrite {relative_name}?", default=False):
+            CONSOLE.print(Panel(
+                Text(f"Kept the existing file unchanged: {relative_name}"),
+                title="Save cancelled",
+                border_style="warning",
+            ))
+            return
+
+    try:
+        if target.exists():
+            target.write_bytes(contents)
+        else:
+            # Exclusive creation prevents silently replacing a file created
+            # between the existence check and the copy.
+            with target.open("xb") as destination:
+                destination.write(contents)
+    except FileExistsError:
+        raise AssistantError(
+            f"{relative_name} was created while saving. Run /save again to "
+            "review and confirm the overwrite."
+        ) from None
+    except OSError as error:
+        raise AssistantError(f"Could not save {relative_name}: {error}") from None
+
+    line_count = len(contents.splitlines())
+    CONSOLE.print(Panel(
+        Text(
+            f"Saved {relative_name}\n"
+            f"{len(contents):,} bytes · {line_count:,} lines"
+        ),
+        title="Project file saved",
+        border_style="green",
+    ))
+
+
 def _show_code(code: str) -> None:
     CONSOLE.print(Panel(
         Syntax(code, "python", line_numbers=True, word_wrap=True),
@@ -644,7 +764,8 @@ def main() -> int:
         "API-backed Python coding assistant\n"
         f"Active model: [bold]{assistant.provider}:{assistant.model}[/bold]\n"
         "Free-tier models only; provider quotas and rate limits apply.\n"
-        "Commands: /model, /context, /clear, /help, /exit",
+        "Commands: /code <prompt>, /save <filename>, /model, /context, "
+        "/clear, /help, /exit",
         title="Dolphin AI",
         border_style="cyan",
     ))
@@ -656,8 +777,9 @@ def main() -> int:
             return 0
         if not user_text:
             continue
-        command, _, argument = user_text.partition(" ")
-        command = command.lower()
+        parts = user_text.split(maxsplit=1)
+        command = parts[0].lower()
+        argument = parts[1] if len(parts) > 1 else ""
         if command in {"/exit", "/quit"}:
             CONSOLE.print("[info]Goodbye.[/info]")
             return 0
@@ -673,11 +795,23 @@ def main() -> int:
             except AssistantError as error:
                 CONSOLE.print(Panel(str(error), title="Model selection", border_style="error"))
             continue
+        if command == "/save":
+            try:
+                _save_working_script(argument)
+            except AssistantError as error:
+                CONSOLE.print(Panel(
+                    redact_sensitive_output(str(error)),
+                    title="Save failed",
+                    border_style="error",
+                ))
+            continue
         if command == "/help":
             CONSOLE.print(
                 "Commands: [cyan]/model[/cyan] · "
                 "[cyan]/model provider:model-id[/cyan] · "
                 "[cyan]/code <prompt>[/cyan] forces code generation · "
+                "[cyan]/save <filename>[/cyan] copies workspace_script.py into "
+                "the project (adds .py when missing; asks before overwrite) · "
                 "[cyan]/context[/cyan] shows retained history and limits · "
                 "[cyan]/clear[/cyan] · [cyan]/exit[/cyan]\n"
                 "Automatic code mode requires a programming keyword and an action "
