@@ -132,7 +132,7 @@ class RuntimeIsolationTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"old bytes\n")
             self.assertEqual(backup.read_bytes(), b"existing backup\n")
 
-    def test_script_receives_only_the_five_approved_environment_values(self):
+    def test_script_receives_only_approved_values_and_guard_domains(self):
         parent_environment = {
             "PATH": "/usr/bin",
             "PYTHONPATH": "/workspace/lib",
@@ -161,8 +161,12 @@ class RuntimeIsolationTests(unittest.TestCase):
                 "LANG": "en_US.UTF-8",
                 "LC_ALL": "C.UTF-8",
                 "HOME": "/home/test",
+                "ALLOWED_DOMAINS": ",".join(
+                    main.configured_allowed_domains("")
+                ),
             },
         )
+        self.assertIn("guard_runner.py", run.call_args.args[0][1])
         notice = " ".join(str(call) for call in console_print.call_args_list)
         self.assertIn("PYTHONPATH", notice)
         self.assertIn("redacted", notice)
@@ -278,7 +282,7 @@ class RuntimeIsolationTests(unittest.TestCase):
         ):
             main._handle_generated_code(Mock(), "original")
 
-        run.assert_called_once_with()
+        run.assert_called_once_with(main.configured_allowed_domains(""))
         repair.assert_called_once()
         self.assertIn(
             "secrets isolated; output redacted",
@@ -334,6 +338,34 @@ class RuntimeIsolationTests(unittest.TestCase):
 
         self.assertTrue(any(
             "limit reached" in str(args[0]).lower()
+            for args, _ in console_print.call_args_list
+        ))
+
+    def test_policy_block_skips_automatic_traceback_repair(self):
+        blocked = subprocess.CompletedProcess(
+            args=["python"],
+            returncode=77,
+            stdout="",
+            stderr="BLOCKED_NETWORK_EGRESS: blocked.example",
+        )
+        assistant = Mock()
+        assistant.current_allowed_domains = ("api.coingecko.com",)
+        with (
+            patch.object(main.Prompt, "ask", return_value="r") as prompt_ask,
+            patch.object(main, "_run_script", return_value=blocked) as run,
+            patch.object(main, "_request_error_fix") as repair,
+            patch.object(main, "_save_code"),
+            patch.object(main, "_show_code"),
+            patch.object(main.CONSOLE, "print") as console_print,
+        ):
+            main._handle_generated_code(assistant, "original")
+
+        run.assert_called_once_with(("api.coingecko.com",))
+        repair.assert_not_called()
+        self.assertIn("api.coingecko.com", prompt_ask.call_args.args[0])
+        self.assertTrue(any(
+            isinstance(args[0], main.Panel)
+            and args[0].title == "Foundry-Guard policy block"
             for args, _ in console_print.call_args_list
         ))
 

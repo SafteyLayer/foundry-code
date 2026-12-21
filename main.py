@@ -64,6 +64,18 @@ MAX_CONTEXT_TOKENS = 6000
 MAX_HISTORY_CONTENT_CHARS = 1500
 MAX_LOAD_CHARS = 25_000
 HISTORY_TRUNCATION_MARKER = "... [truncated in history]"
+BASELINE_ALLOWED_DOMAINS = ("api.hyperliquid.xyz", "api.coingecko.com")
+BASELINE_DOMAINS_ENV = "FOUNDRY_GUARD_BASELINE_DOMAINS"
+ALLOWED_DOMAINS_ENV = "ALLOWED_DOMAINS"
+RUNNER_PATH = Path(__file__).resolve().with_name("guard_runner.py")
+DOMAIN_MENTION_RE = re.compile(
+    r"(?<![\w.-])(?P<host>(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+"
+    r"[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)(?::\d+)?",
+    re.I,
+)
+POLICY_BLOCK_RE = re.compile(
+    r"BLOCKED_(?:NETWORK_EGRESS|FILE_WRITE):", re.I
+)
 SCRIPT_ENV_ALLOWLIST = {
     "HOME",
     "LANG",
@@ -198,6 +210,7 @@ class CodingAssistant:
         self.total_output_tokens = 0
         self._last_request_is_code = False
         self.loaded_script_context: tuple[str, str] | None = None
+        self.current_allowed_domains = configured_allowed_domains("")
 
     @staticmethod
     def _estimated_tokens(messages: list[dict[str, str]]) -> int:
@@ -485,6 +498,56 @@ def _is_free_model(provider: str, model: str) -> bool:
     return False
 
 
+def _normalize_domain(value: str) -> str | None:
+    value = value.strip().rstrip(".").lower()
+    if not value or any(character in value for character in "/:@[]"):
+        return None
+    try:
+        domain = value.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    labels = domain.split(".")
+    if (
+        len(domain) > 253
+        or len(labels) < 2
+        or any(
+            not label
+            or len(label) > 63
+            or label.startswith("-")
+            or label.endswith("-")
+            or not all(character.isalnum() or character == "-" for character in label)
+            for label in labels
+        )
+    ):
+        return None
+    return domain
+
+
+def configured_allowed_domains(prompt: str) -> tuple[str, ...]:
+    """Combine built-in/configured baseline domains with domains in the prompt."""
+    configured_baseline = os.environ.get(BASELINE_DOMAINS_ENV, "")
+    values = list(BASELINE_ALLOWED_DOMAINS)
+    values.extend(configured_baseline.split(","))
+    values.extend(match.group("host") for match in DOMAIN_MENTION_RE.finditer(prompt))
+    domains = {
+        normalized
+        for value in values
+        if (normalized := _normalize_domain(value)) is not None
+    }
+    return tuple(sorted(domains))
+
+
+def _is_policy_block(stderr: str) -> bool:
+    return bool(POLICY_BLOCK_RE.search(stderr))
+
+
+def _assistant_allowed_domains(assistant: Any) -> tuple[str, ...]:
+    domains = getattr(assistant, "current_allowed_domains", None)
+    if isinstance(domains, (tuple, list, set, frozenset)):
+        return tuple(sorted(str(domain) for domain in domains))
+    return configured_allowed_domains("")
+
+
 def _save_code(code: str) -> None:
     try:
         SCRIPT_PATH.write_text(code, encoding="utf-8")
@@ -740,6 +803,10 @@ def _ask_for_user_fix(assistant: CodingAssistant, current_code: str) -> str | No
     change = Prompt.ask("Describe the change (or press Enter to cancel)").strip()
     if not change:
         return None
+    assistant.current_allowed_domains = tuple(sorted(
+        set(_assistant_allowed_domains(assistant))
+        | set(configured_allowed_domains(change))
+    ))
     request = (
         "Return a complete corrected Python file in exactly one ```python code "
         "block. Do not include prose. Apply this requested change:\n"
@@ -765,17 +832,22 @@ def _request_error_fix(
     return extract_code(completion.text)
 
 
-def _run_script() -> subprocess.CompletedProcess[str]:
+def _run_script(
+    allowed_domains: tuple[str, ...] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if allowed_domains is None:
+        allowed_domains = configured_allowed_domains("")
     CONSOLE.print(
         "[warning]This runs generated code on this workspace with your account's "
         "permissions. Subprocess secret isolation and output redaction are active: "
         "the subprocess receives only PATH, PYTHONPATH, LANG, LC_ALL, and HOME when "
-        "available, and captured output is redacted before display or repair. "
-        "This is not a security sandbox.[/warning]"
+        "available. Foundry-Guard checks Python socket calls and file writes; it is "
+        "not an operating-system sandbox. Captured output is redacted before display "
+        "or repair.[/warning]"
     )
     try:
         result = subprocess.run(
-            [sys.executable, str(SCRIPT_PATH)],
+            [sys.executable, str(RUNNER_PATH), str(SCRIPT_PATH)],
             cwd=SCRIPT_PATH.parent,
             text=True,
             capture_output=True,
@@ -785,7 +857,7 @@ def _run_script() -> subprocess.CompletedProcess[str]:
                 key: value
                 for key, value in os.environ.items()
                 if key in SCRIPT_ENV_ALLOWLIST
-            },
+            } | {ALLOWED_DOMAINS_ENV: ",".join(allowed_domains)},
         )
         result.stdout = redact_sensitive_output(result.stdout or "")
         result.stderr = redact_sensitive_output(result.stderr or "")
@@ -814,8 +886,11 @@ def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
     _show_code(code)
     traceback_repair_attempts = 0
     while True:
+        allowed_domains = _assistant_allowed_domains(assistant)
         choice = Prompt.ask(
-            "[R]un (secrets isolated; output redacted), [F]ix, or [C]ontinue",
+            "[R]un (allowed domains: "
+            + (", ".join(allowed_domains) or "none")
+            + "; secrets isolated; output redacted), [F]ix, or [C]ontinue",
             choices=["r", "f", "c"],
             default="c",
             case_sensitive=False,
@@ -836,7 +911,7 @@ def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
             continue
 
         try:
-            result = _run_script()
+            result = _run_script(allowed_domains)
             stdout = redact_sensitive_output(result.stdout or "")
             stderr_output = redact_sensitive_output(result.stderr or "")
             if stdout.strip():
@@ -845,6 +920,17 @@ def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
                 CONSOLE.print("[success]Script finished successfully.[/success]")
                 return
             stderr = stderr_output.strip() or f"Process exited with status {result.returncode}."
+            if _is_policy_block(stderr):
+                CONSOLE.print(Panel(
+                    f"{stderr[-12000:]}\n\n"
+                    "Foundry-Guard blocked this operation. The assistant will not "
+                    "automatically change code to bypass the policy. Update the "
+                    "request or the allowed-domain configuration, then choose Run "
+                    "again explicitly.",
+                    title="Foundry-Guard policy block",
+                    border_style="error",
+                ))
+                return
             if traceback_repair_attempts >= MAX_TRACEBACK_REPAIRS:
                 CONSOLE.print(
                     "[warning]Automatic traceback repair limit reached "
@@ -893,6 +979,7 @@ def main() -> int:
         "API-backed Python coding assistant\n"
         f"Active model: [bold]{assistant.provider}:{assistant.model}[/bold]\n"
         "Free-tier models only; provider quotas and rate limits apply.\n"
+        "Foundry-Guard restricts Python network calls and workspace writes.\n"
         "Commands: /code <prompt>, /load <filename>, /save <filename>, "
         "/model, /context, "
         "/clear, /help, /exit",
@@ -961,6 +1048,10 @@ def main() -> int:
                 "Free models: gemini:gemini-3.5-flash-lite, "
                 "openrouter:qwen/qwen-2.5-coder-32b-instruct:free, "
                 "openrouter:meta-llama/llama-3.3-70b-instruct:free.\n"
+                "Foundry-Guard permits domains named in the code prompt plus "
+                "api.hyperliquid.xyz and api.coingecko.com. Add baseline domains "
+                f"with {BASELINE_DOMAINS_ENV} (comma-separated). These are "
+                "Python-level checks, not an OS sandbox.\n"
                 "Code requests are saved to workspace_script.py. Review code before "
                 "choosing Run."
             )
@@ -977,6 +1068,10 @@ def main() -> int:
             is_code, api_prompt = classify_request(user_text)
 
         try:
+            if is_code:
+                assistant.current_allowed_domains = configured_allowed_domains(
+                    api_prompt
+                )
             completion = assistant.respond(api_prompt, is_code=is_code)
             if is_code:
                 code = extract_code(completion.text)
