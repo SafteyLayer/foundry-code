@@ -1,7 +1,9 @@
 [project]
 name = "python-template"
 version = "0.1.0"
-description = ""
+description = "API-backed terminal coding assistant"
 authors = ["Your Name <you@example.com>"]
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "rich>=13.7,<15",
+]
