@@ -248,7 +248,11 @@ class RuntimeIsolationTests(unittest.TestCase):
             patch.object(main, "_run_script", side_effect=failures) as run,
             patch.object(
                 main, "_request_error_fix",
-                side_effect=["patched one", "patched two", "patched three"],
+                side_effect=[
+                    "print('patched one')",
+                    "print('patched two')",
+                    "print('patched three')",
+                ],
             ) as repair,
             patch.object(main, "_save_code") as save,
             patch.object(main, "_show_code"),
@@ -259,7 +263,9 @@ class RuntimeIsolationTests(unittest.TestCase):
         self.assertEqual(run.call_count, 4)
         self.assertEqual(repair.call_count, main.MAX_TRACEBACK_REPAIRS)
         self.assertEqual(save.call_args_list[-3:], [
-            call("patched one"), call("patched two"), call("patched three")
+            call("print('patched one')"),
+            call("print('patched two')"),
+            call("print('patched three')"),
         ])
         self.assertTrue(any(
             "limit reached" in str(args[0]).lower()
@@ -327,7 +333,9 @@ class RuntimeIsolationTests(unittest.TestCase):
             patch.object(
                 main, "_request_error_fix",
                 side_effect=[
-                    "patched one", "patched two", main.AssistantError("offline")
+                    "print('patched one')",
+                    "print('patched two')",
+                    main.AssistantError("offline"),
                 ],
             ),
             patch.object(main, "_save_code"),
@@ -416,6 +424,127 @@ class RuntimeIsolationTests(unittest.TestCase):
                 "meta-llama/llama-3.3-70b-instruct:free",
             ),
         )
+
+
+class ScriptSpecTests(unittest.TestCase):
+    def test_registration_normalization_duplicates_and_clear(self):
+        with patch.object(main.CONSOLE, "print"):
+            assistant = main.CodingAssistant()
+            assistant.add_spec_rule("contains:  import pathlib ")
+            assistant.add_spec_rule("not_contains:eval(")
+            assistant.add_spec_rule("def:main")
+            assistant.add_spec_rule("Use a main guard")
+            assistant.add_spec_rule("def:main")
+
+            self.assertEqual(assistant.active_specs, [
+                "contains:import pathlib",
+                "not_contains:eval(",
+                "def:main",
+                "Use a main guard",
+            ])
+            with self.assertRaisesRegex(main.AssistantError, "function name"):
+                assistant.add_spec_rule("def:not-valid")
+            with self.assertRaisesRegex(main.AssistantError, "after `contains:`"):
+                assistant.add_spec_rule("contains:")
+
+            assistant.clear_spec_rules()
+
+        self.assertEqual(assistant.active_specs, [])
+
+    def test_validator_checks_syntax_text_rules_and_ast_function_names(self):
+        rules = [
+            "contains:import pathlib",
+            "not_contains:eval(",
+            "def:main",
+            "def:async_task",
+        ]
+        valid_code = (
+            "import pathlib\n"
+            "def main():\n    return pathlib.Path('.')\n"
+            "async def async_task():\n    return None\n"
+        )
+        self.assertEqual(main.validate_script_specs(valid_code, rules), [])
+
+        violations = main.validate_script_specs(
+            "def helper():\n    eval('1')\n", rules
+        )
+        self.assertTrue(any("contains:import pathlib" in item for item in violations))
+        self.assertTrue(any("not_contains:eval(" in item for item in violations))
+        self.assertTrue(any("def:main" in item for item in violations))
+        self.assertTrue(any("def:async_task" in item for item in violations))
+        self.assertEqual(
+            main.validate_script_specs("def broken(:\n", []),
+            ["Python syntax: invalid syntax at line 1 (candidate must parse)"],
+        )
+
+    def test_plain_text_rules_are_mandatory_in_code_and_repair_prompt(self):
+        prompt = main._code_system_prompt(["Use a main guard"])
+        self.assertIn("mandatory requirements", prompt)
+        self.assertIn("- Use a main guard", prompt)
+
+    def test_spec_repair_rechecks_each_candidate_and_accepts_compliant_result(self):
+        assistant = Mock()
+        assistant.active_specs = ["contains:required"]
+        with (
+            patch.object(
+                main, "_request_spec_fix",
+                side_effect=["print('still missing')", "print('required')"],
+            ) as repair,
+            patch.object(main.CONSOLE, "print"),
+        ):
+            result = main._ensure_spec_compliance(assistant, "print('initial')")
+
+        self.assertEqual(result, "print('required')")
+        self.assertEqual(repair.call_count, 2)
+        self.assertIn("contains:required", repair.call_args_list[0].args[2][0])
+
+    def test_exhausted_spec_repairs_never_save_show_or_run_candidate(self):
+        assistant = Mock()
+        assistant.active_specs = ["def:required"]
+        with (
+            patch.object(
+                main, "_request_spec_fix", return_value="print('still missing')"
+            ) as repair,
+            patch.object(main, "_save_code") as save,
+            patch.object(main, "_show_code") as show,
+            patch.object(main, "_run_script") as run,
+            patch.object(main.Prompt, "ask") as prompt,
+            patch.object(main.CONSOLE, "print") as console_print,
+        ):
+            main._handle_generated_code(assistant, "print('initial')")
+
+        self.assertEqual(repair.call_count, main.MAX_SPEC_REPAIRS)
+        save.assert_not_called()
+        show.assert_not_called()
+        run.assert_not_called()
+        prompt.assert_not_called()
+        panels = [
+            args[0] for args, _ in console_print.call_args_list
+            if args and isinstance(args[0], main.Panel)
+        ]
+        violation_panels = [
+            panel for panel in panels if panel.title == "SPEC VIOLATION"
+        ]
+        self.assertEqual(len(violation_panels), main.MAX_SPEC_REPAIRS + 1)
+        self.assertTrue(all("def:required" in str(panel.renderable)
+                            for panel in violation_panels))
+
+    def test_spec_commands_are_local_visible_and_clear_rules(self):
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "gemini-test-key"}, clear=True),
+            patch.object(main.Prompt, "ask", side_effect=[
+                "/spec def:main", "/specs", "/spec clear", "/help", "/exit"
+            ]),
+            patch.object(main.CONSOLE, "print") as console_print,
+        ):
+            self.assertEqual(main.main(), 0)
+
+        output = "\n".join(str(args[0]) for args, _ in console_print.call_args_list)
+        self.assertIn("/spec <rule>", output)
+        self.assertIn("/specs", output)
+        self.assertIn("Active script specifications", output)
+        self.assertIn("def:main", output)
+        self.assertIn("Cleared 1 active specification", output)
 
 
 class ConversationContextTests(unittest.TestCase):

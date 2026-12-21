@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import keyword
 import os
 import re
 import subprocess
@@ -59,6 +61,7 @@ SCRIPT_PATH = Path(__file__).resolve().with_name("workspace_script.py")
 REQUEST_TIMEOUT_SECONDS = 90
 SCRIPT_TIMEOUT_SECONDS = 120
 MAX_TRACEBACK_REPAIRS = 3
+MAX_SPEC_REPAIRS = MAX_TRACEBACK_REPAIRS
 MAX_CONTEXT_TURNS = 6
 MAX_CONTEXT_TOKENS = 6000
 MAX_HISTORY_CONTENT_CHARS = 1500
@@ -150,6 +153,82 @@ def extract_code(reply: str) -> str:
     return match.group(1).strip() + "\n"
 
 
+def normalize_spec_rule(rule: str) -> str:
+    """Validate and normalize a session-scoped script specification."""
+    rule = rule.strip()
+    if not rule:
+        raise AssistantError("Usage: /spec <rule> or /spec clear")
+
+    for prefix in ("contains:", "not_contains:", "def:"):
+        if rule.lower().startswith(prefix):
+            value = rule[len(prefix):].strip()
+            if not value:
+                raise AssistantError(
+                    f"Add a value after `{prefix}`."
+                )
+            if prefix == "def:" and (
+                not value.isidentifier() or keyword.iskeyword(value)
+            ):
+                raise AssistantError(
+                    "A `def:` rule needs a valid Python function name, "
+                    "for example `def:main`."
+                )
+            return f"{prefix}{value}"
+    return rule
+
+
+def validate_script_specs(code: str, rules: list[str]) -> list[str]:
+    """Return deterministic Python syntax and structural rule violations."""
+    violations: list[str] = []
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as error:
+        location = f" at line {error.lineno}" if error.lineno else ""
+        violations.append(
+            f"Python syntax: {error.msg}{location} (candidate must parse)"
+        )
+        tree = None
+
+    function_names = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    } if tree is not None else set()
+
+    for rule in rules:
+        if rule.startswith("contains:"):
+            required = rule[len("contains:"):]
+            if required not in code:
+                violations.append(
+                    f"{rule} — required text was not found"
+                )
+        elif rule.startswith("not_contains:"):
+            forbidden = rule[len("not_contains:"):]
+            if forbidden in code:
+                violations.append(
+                    f"{rule} — forbidden text was found"
+                )
+        elif rule.startswith("def:"):
+            name = rule[len("def:"):]
+            if name not in function_names:
+                violations.append(
+                    f"{rule} — function `{name}` is not defined"
+                )
+    return violations
+
+
+def _code_system_prompt(rules: list[str]) -> str:
+    if not rules:
+        return CODE_SYSTEM_PROMPT
+    listed_rules = "\n".join(f"- {rule}" for rule in rules)
+    return (
+        f"{CODE_SYSTEM_PROMPT}\n\n"
+        "Active script specifications are mandatory requirements. Satisfy all "
+        "of them in the complete Python program:\n"
+        f"{listed_rules}"
+    )
+
+
 def classify_request(prompt: str) -> tuple[bool, str]:
     """Choose code mode only for /code or explicit programming intent."""
     prompt = prompt.strip()
@@ -202,6 +281,7 @@ class CodingAssistant:
             if os.environ.get(config["key"], "").strip()
         }
         self.messages: list[dict[str, str]] = []
+        self.active_specs: list[str] = []
         self.provider = next(
             (name for name in PROVIDER_ORDER if name in self.keys), ""
         )
@@ -269,6 +349,30 @@ class CodingAssistant:
             f"Estimated history tokens: {self._estimated_tokens(self.messages)} "
             f"/ {MAX_CONTEXT_TOKENS}"
         )
+
+    def add_spec_rule(self, rule: str) -> None:
+        normalized = normalize_spec_rule(rule)
+        if normalized in self.active_specs:
+            CONSOLE.print(f"[warning]Specification already active: {normalized}[/warning]")
+            return
+        self.active_specs.append(normalized)
+        CONSOLE.print(f"[success]Added specification: {normalized}[/success]")
+
+    def clear_spec_rules(self) -> None:
+        count = len(self.active_specs)
+        self.active_specs.clear()
+        CONSOLE.print(
+            f"[success]Cleared {count} active specification"
+            f"{'' if count == 1 else 's'}.[/success]"
+        )
+
+    def show_specs(self) -> None:
+        if not self.active_specs:
+            CONSOLE.print("No active specifications. Add one with /spec <rule>.")
+            return
+        CONSOLE.print("Active script specifications:")
+        for index, rule in enumerate(self.active_specs, start=1):
+            CONSOLE.print(f"  {index}. {rule}")
 
     def ensure_configured(self) -> None:
         if not self.keys:
@@ -346,7 +450,7 @@ class CodingAssistant:
             "messages": [{
                 "role": "system",
                 "content": (
-                    CODE_SYSTEM_PROMPT
+                    _code_system_prompt(self.active_specs)
                     if self._last_request_is_code else SYSTEM_PROMPT
                 ),
             }]
@@ -832,6 +936,54 @@ def _request_error_fix(
     return extract_code(completion.text)
 
 
+def _request_spec_fix(
+    assistant: CodingAssistant, current_code: str, violations: list[str]
+) -> str:
+    request = (
+        "The candidate Python file failed deterministic validation. Return one "
+        "complete corrected Python file inside exactly one ```python code block, "
+        "with no prose. Fix every listed violation and preserve the program's "
+        "intended behavior.\n\n"
+        "Validation failures:\n"
+        + "\n".join(f"- {violation}" for violation in violations)
+        + f"\n\nCurrent candidate:\n```python\n{current_code}```"
+    )
+    completion = assistant.respond(request, is_code=True)
+    return extract_code(completion.text)
+
+
+def _ensure_spec_compliance(
+    assistant: CodingAssistant, code: str
+) -> str | None:
+    """Validate and, within a fixed cap, repair a candidate before it is saved."""
+    rules = getattr(assistant, "active_specs", [])
+    if not isinstance(rules, list):
+        rules = []
+    violations = validate_script_specs(code, rules)
+    repair_attempts = 0
+    while violations:
+        CONSOLE.print(Panel(
+            "\n".join(violations),
+            title="SPEC VIOLATION",
+            border_style="error",
+        ))
+        if repair_attempts >= MAX_SPEC_REPAIRS:
+            CONSOLE.print(
+                "[warning]Automatic specification repair limit reached "
+                f"({MAX_SPEC_REPAIRS} attempts). The non-compliant candidate "
+                "was not saved or made available to Run.[/warning]"
+            )
+            return None
+        repair_attempts += 1
+        CONSOLE.print(
+            f"Requesting specification repair "
+            f"({repair_attempts}/{MAX_SPEC_REPAIRS})…"
+        )
+        code = _request_spec_fix(assistant, code, violations)
+        violations = validate_script_specs(code, rules)
+    return code
+
+
 def _run_script(
     allowed_domains: tuple[str, ...] | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -882,6 +1034,10 @@ def _run_script(
 
 
 def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
+    compliant_code = _ensure_spec_compliance(assistant, code)
+    if compliant_code is None:
+        return
+    code = compliant_code
     _save_code(code)
     _show_code(code)
     traceback_repair_attempts = 0
@@ -900,6 +1056,9 @@ def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
         if choice == "f":
             try:
                 fixed = _ask_for_user_fix(assistant, code)
+                if fixed is None:
+                    continue
+                fixed = _ensure_spec_compliance(assistant, fixed)
                 if fixed is None:
                     continue
                 code = fixed
@@ -941,7 +1100,11 @@ def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
             CONSOLE.print(Panel(stderr[-12000:], title="Script traceback", border_style="error"))
             CONSOLE.print("Sending the traceback to the model for a corrected version…")
             traceback_repair_attempts += 1
-            code = _request_error_fix(assistant, code, stderr)
+            repaired = _request_error_fix(assistant, code, stderr)
+            repaired = _ensure_spec_compliance(assistant, repaired)
+            if repaired is None:
+                return
+            code = repaired
             _save_code(code)
             _show_code(code)
             # The patched version is shown and saved, but is never rerun without
@@ -981,7 +1144,7 @@ def main() -> int:
         "Free-tier models only; provider quotas and rate limits apply.\n"
         "Foundry-Guard restricts Python network calls and workspace writes.\n"
         "Commands: /code <prompt>, /load <filename>, /save <filename>, "
-        "/model, /context, "
+        "/spec <rule>, /spec clear, /specs, /model, /context, "
         "/clear, /help, /exit",
         title="Dolphin AI",
         border_style="cyan",
@@ -1005,6 +1168,20 @@ def main() -> int:
             continue
         if command == "/context":
             assistant.show_context()
+            continue
+        if command == "/spec":
+            if argument.strip().lower() == "clear":
+                assistant.clear_spec_rules()
+            else:
+                try:
+                    assistant.add_spec_rule(argument)
+                except AssistantError as error:
+                    CONSOLE.print(Panel(
+                        str(error), title="Specification rule", border_style="error"
+                    ))
+            continue
+        if command == "/specs":
+            assistant.show_specs()
             continue
         if command == "/model":
             try:
@@ -1041,6 +1218,10 @@ def main() -> int:
                 "the working script and context for the next code request · "
                 "[cyan]/save <filename>[/cyan] copies workspace_script.py into "
                 "the project (adds .py when missing; asks before overwrite) · "
+                "[cyan]/spec <rule>[/cyan] adds a session rule "
+                "(contains:, not_contains:, def:, or plain text) · "
+                "[cyan]/spec clear[/cyan] clears rules · "
+                "[cyan]/specs[/cyan] lists active rules · "
                 "[cyan]/context[/cyan] shows retained history and limits · "
                 "[cyan]/clear[/cyan] · [cyan]/exit[/cyan]\n"
                 "Automatic code mode requires a programming keyword and an action "
