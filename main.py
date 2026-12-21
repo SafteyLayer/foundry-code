@@ -62,7 +62,7 @@ SCRIPT_ENV_ALLOWLIST = {
 PROVIDERS = {
     "gemini": {
         "key": "GEMINI_API_KEY",
-        "default_model": "gemini-2.5-flash",
+        "default_model": "gemini-3.5-flash-lite",
         "endpoint": (
             "https://generativelanguage.googleapis.com/v1beta/openai/"
             "chat/completions"
@@ -76,7 +76,7 @@ PROVIDERS = {
 }
 PROVIDER_ORDER = ("gemini", "openrouter")
 FREE_MODELS = {
-    "gemini": ("gemini-2.5-flash",),
+    "gemini": ("gemini-3.5-flash-lite",),
     "openrouter": (
         "qwen/qwen-2.5-coder-32b-instruct:free",
         "meta-llama/llama-3.3-70b-instruct:free",
@@ -150,7 +150,7 @@ class CodingAssistant:
         if ":" not in selection:
             raise AssistantError(
                 "Use `/model provider:model-id`, for example "
-                "`/model gemini:gemini-2.5-flash` or "
+                "`/model gemini:gemini-3.5-flash-lite` or "
                 "`/model openrouter:qwen/qwen-2.5-coder-32b-instruct:free`."
             )
         provider, model = selection.split(":", 1)
@@ -332,7 +332,7 @@ class CodingAssistant:
 
 def _is_free_model(provider: str, model: str) -> bool:
     if provider == "gemini":
-        return model == "gemini-2.5-flash"
+        return model == "gemini-3.5-flash-lite"
     if provider == "openrouter":
         return model.endswith(":free")
     return False
@@ -498,7 +498,7 @@ def main() -> int:
                 "Commands: [cyan]/model[/cyan] · "
                 "[cyan]/model provider:model-id[/cyan] · "
                 "[cyan]/clear[/cyan] · [cyan]/exit[/cyan]\n"
-                "Free models: gemini:gemini-2.5-flash, "
+                "Free models: gemini:gemini-3.5-flash-lite, "
                 "openrouter:qwen/qwen-2.5-coder-32b-instruct:free, "
                 "openrouter:meta-llama/llama-3.3-70b-instruct:free.\n"
                 "Code requests are saved to workspace_script.py. Review code before "
