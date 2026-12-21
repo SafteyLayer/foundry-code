@@ -28,18 +28,31 @@ CONSOLE = Console(theme=Theme({
 }))
 
 SYSTEM_PROMPT = (
-    "You are a precise coding assistant. Answer questions normally. When asked to "
-    "build, write, implement, or script something, return one complete, runnable "
-    "Python program inside exactly one fenced code block that starts with "
-    "```python on its own line. Do not put explanations before or after that "
-    "code block. For code-fix requests, return the complete corrected program, "
-    "not a diff. Never claim that code was executed unless the user explicitly "
-    "chose Run and the CLI reports the result."
+    "You are a helpful coding assistant. Answer general questions, brainstorming, "
+    "and recommendations in natural conversational prose. Do not invent a coding "
+    "task or wrap ordinary answers in code fences. Only produce code when the "
+    "user explicitly asks for a programming task. Never claim code was executed "
+    "unless the user explicitly chose Run and the CLI reports the result."
+)
+CODE_SYSTEM_PROMPT = (
+    "The user explicitly requested code. Return one complete, runnable Python "
+    "program inside exactly one fenced code block that starts with ```python on "
+    "its own line. Do not put explanations before or after that code block. "
+    "For code-fix requests, return the complete corrected program, not a diff. "
+    "Never claim code was executed unless the user explicitly chose Run and the "
+    "CLI reports the result."
 )
 
-CODE_REQUEST_RE = re.compile(
-    r"\b(build|write|create|implement|script|code|program|generate)\b", re.I
+PROGRAMMING_KEYWORD_RE = re.compile(
+    r"\b(?:python|script|function|class|api|scrape|bot|regex|sql|json|csv|"
+    r"async|endpoint|debug|fix|refactor|import)\b|\bdef\s",
+    re.I,
 )
+CODE_ACTION_RE = re.compile(
+    r"\b(?:write|create|build|generate|code|implement|make)\b",
+    re.I,
+)
+FORCE_CODE_RE = re.compile(r"^/code(?:\s+|$)", re.I)
 SCRIPT_PATH = Path(__file__).resolve().with_name("workspace_script.py")
 REQUEST_TIMEOUT_SECONDS = 90
 SCRIPT_TIMEOUT_SECONDS = 120
@@ -106,6 +119,19 @@ def extract_code(reply: str) -> str:
             "Nothing was saved or executed; ask it to return a complete Python file."
         )
     return match.group(1).strip() + "\n"
+
+
+def classify_request(prompt: str) -> tuple[bool, str]:
+    """Choose code mode only for /code or explicit programming intent."""
+    prompt = prompt.strip()
+    forced = FORCE_CODE_RE.match(prompt)
+    if forced:
+        return True, prompt[forced.end():].strip()
+    is_programming_request = bool(
+        PROGRAMMING_KEYWORD_RE.search(prompt)
+        and CODE_ACTION_RE.search(prompt)
+    )
+    return is_programming_request, prompt
 
 
 def _usage_count(usage: dict[str, Any], *keys: str) -> int | None:
@@ -205,7 +231,13 @@ class CodingAssistant:
             headers["X-Title"] = "Dolphin AI Coding Assistant"
         payload = {
             "model": model,
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}]
+            "messages": [{
+                "role": "system",
+                "content": (
+                    CODE_SYSTEM_PROMPT
+                    if self._last_request_is_code else SYSTEM_PROMPT
+                ),
+            }]
             + self.messages,
             "max_tokens": 4096,
             "temperature": 0.2 if self._last_request_is_code else 0.7,
@@ -497,7 +529,10 @@ def main() -> int:
             CONSOLE.print(
                 "Commands: [cyan]/model[/cyan] · "
                 "[cyan]/model provider:model-id[/cyan] · "
+                "[cyan]/code <prompt>[/cyan] forces code generation · "
                 "[cyan]/clear[/cyan] · [cyan]/exit[/cyan]\n"
+                "Automatic code mode requires a programming keyword and an action "
+                "verb; other questions get conversational answers.\n"
                 "Free models: gemini:gemini-3.5-flash-lite, "
                 "openrouter:qwen/qwen-2.5-coder-32b-instruct:free, "
                 "openrouter:meta-llama/llama-3.3-70b-instruct:free.\n"
@@ -506,12 +541,18 @@ def main() -> int:
             )
             continue
         if command.startswith("/"):
-            CONSOLE.print("[warning]Unknown command. Use /help.[/warning]")
-            continue
+            is_code, api_prompt = classify_request(user_text)
+            if not is_code:
+                CONSOLE.print("[warning]Unknown command. Use /help.[/warning]")
+                continue
+            if not api_prompt:
+                CONSOLE.print("[warning]Usage: /code <prompt>[/warning]")
+                continue
+        else:
+            is_code, api_prompt = classify_request(user_text)
 
-        is_code = bool(CODE_REQUEST_RE.search(user_text))
         try:
-            completion = assistant.respond(user_text, is_code=is_code)
+            completion = assistant.respond(api_prompt, is_code=is_code)
             if is_code:
                 code = extract_code(completion.text)
                 _handle_generated_code(assistant, code)
