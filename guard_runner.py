@@ -19,7 +19,14 @@ from typing import Any
 
 
 WORKSPACE_DIR = Path(__file__).resolve().parent
-PROTECTED_FILES = {"main.py", "guard_runner.py", "pyproject.toml", ".replit"}
+PROTECTED_FILES = {
+    "main.py",
+    "guard_runner.py",
+    "pyproject.toml",
+    ".replit",
+    "audit_ledger.jsonl",
+    "audit_ledger.head",
+}
 _ORIGINAL_BUILTINS_OPEN = builtins.open
 _ORIGINAL_IO_OPEN = io.open
 _ORIGINAL_OS_OPEN = os.open
@@ -278,13 +285,24 @@ def run_script(script_path: str, allowed_domains: set[str]) -> int:
     script = Path(script_path)
     if not script.is_absolute():
         script = WORKSPACE_DIR / script
-    resolved_script = script.resolve()
-    expected_script = (WORKSPACE_DIR / "workspace_script.py").resolve()
-    if resolved_script != expected_script:
+    try:
+        resolved_script = script.resolve(strict=True)
+        resolved_script.relative_to(WORKSPACE_DIR)
+    except (OSError, RuntimeError, ValueError):
         print(
-            "Refusing to run a script other than workspace_script.py.",
+            "Refusing to run a script outside the workspace or a missing script.",
             file=sys.stderr,
         )
+        return 2
+    if (
+        not resolved_script.is_file()
+        or resolved_script.suffix.lower() != ".py"
+        or resolved_script in {
+            (WORKSPACE_DIR / filename).resolve()
+            for filename in PROTECTED_FILES
+        }
+    ):
+        print("Refusing to run a protected or non-Python file.", file=sys.stderr)
         return 2
 
     guard = RuntimeGuard(allowed_domains)

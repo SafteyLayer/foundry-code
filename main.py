@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import ast
 from contextlib import closing
+from datetime import datetime, timezone
+import hashlib
 import json
 import keyword
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -76,6 +79,9 @@ BASELINE_ALLOWED_DOMAINS = ("api.hyperliquid.xyz", "api.coingecko.com")
 BASELINE_DOMAINS_ENV = "FOUNDRY_GUARD_BASELINE_DOMAINS"
 ALLOWED_DOMAINS_ENV = "ALLOWED_DOMAINS"
 RUNNER_PATH = Path(__file__).resolve().with_name("guard_runner.py")
+AUDIT_LEDGER_PATH = Path(WORKSPACE_DIR) / "audit_ledger.jsonl"
+AUDIT_HEAD_PATH = Path(WORKSPACE_DIR) / "audit_ledger.head"
+AUDIT_GENESIS_HASH = "0" * 64
 DOMAIN_MENTION_RE = re.compile(
     r"(?<![\w.-])(?P<host>(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+"
     r"[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)(?::\d+)?",
@@ -886,6 +892,183 @@ def _is_policy_block(stderr: str) -> bool:
     return bool(POLICY_BLOCK_RE.search(stderr))
 
 
+def _canonical_audit_json(entry: dict[str, Any]) -> str:
+    """Serialize an audit record deterministically for hashing and storage."""
+    return json.dumps(
+        entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+
+
+def _append_audit_entry(
+    event: str,
+    script: str,
+    script_sha256: str | None,
+    exit_code: int | None = None,
+) -> dict[str, Any]:
+    """Append one canonical, hash-chained event to the workspace ledger."""
+    ledger = AUDIT_LEDGER_PATH
+    if ledger.is_symlink() or AUDIT_HEAD_PATH.is_symlink():
+        raise AssistantError("Audit ledger files cannot be symbolic links.")
+    existing = verify_audit_ledger()
+    if not existing["valid"]:
+        raise AssistantError(
+            f"Cannot append to the audit ledger: line {existing['line']} "
+            f"{existing['error']}."
+        )
+    previous_hash = AUDIT_GENESIS_HASH
+    if existing["entries"]:
+        previous_hash = existing["entries"][-1]["entry_hash"]
+
+    entry: dict[str, Any] = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "event": event,
+        "script": script,
+        "script_sha256": script_sha256,
+        "exit_code": exit_code,
+        "prev_hash": previous_hash,
+    }
+    entry["entry_hash"] = hashlib.sha256(
+        _canonical_audit_json(entry).encode("utf-8")
+    ).hexdigest()
+    try:
+        with ledger.open("a", encoding="utf-8") as destination:
+            destination.write(_canonical_audit_json(entry) + "\n")
+        AUDIT_HEAD_PATH.write_text(
+            f"{len(existing['entries']) + 1} {entry['entry_hash']}\n",
+            encoding="ascii",
+        )
+    except OSError as error:
+        raise AssistantError(f"Could not write the audit ledger: {error}") from None
+    return entry
+
+
+def verify_audit_ledger() -> dict[str, Any]:
+    """Verify every ledger record, reporting the first malformed/tampered line."""
+    entries: list[dict[str, Any]] = []
+    if AUDIT_LEDGER_PATH.is_symlink() or AUDIT_HEAD_PATH.is_symlink():
+        return {
+            "valid": False, "entries": entries, "line": 1,
+            "error": "audit ledger files cannot be symbolic links",
+        }
+    if not AUDIT_LEDGER_PATH.exists():
+        if AUDIT_HEAD_PATH.exists():
+            return {
+                "valid": False, "entries": entries, "line": 1,
+                "error": "ledger is missing but its saved chain head remains",
+            }
+        return {"valid": True, "entries": entries, "line": None, "error": None}
+    previous_hash = AUDIT_GENESIS_HASH
+    try:
+        with AUDIT_LEDGER_PATH.open("r", encoding="utf-8") as source:
+            for line_number, line in enumerate(source, start=1):
+                try:
+                    entry = json.loads(line)
+                except (json.JSONDecodeError, TypeError):
+                    return {
+                        "valid": False, "entries": entries, "line": line_number,
+                        "error": "malformed JSON",
+                    }
+                if not isinstance(entry, dict):
+                    return {
+                        "valid": False, "entries": entries, "line": line_number,
+                        "error": "record is not a JSON object",
+                    }
+                required = {
+                    "timestamp_utc", "event", "script", "script_sha256",
+                    "exit_code", "prev_hash", "entry_hash",
+                }
+                if not required.issubset(entry):
+                    return {
+                        "valid": False, "entries": entries, "line": line_number,
+                        "error": "record is missing required fields",
+                    }
+                if entry["prev_hash"] != previous_hash:
+                    return {
+                        "valid": False, "entries": entries, "line": line_number,
+                        "error": "previous hash does not match",
+                    }
+                claimed_hash = entry.get("entry_hash")
+                hash_payload = {key: value for key, value in entry.items()
+                                if key != "entry_hash"}
+                actual_hash = hashlib.sha256(
+                    _canonical_audit_json(hash_payload).encode("utf-8")
+                ).hexdigest()
+                if not isinstance(claimed_hash, str) or claimed_hash != actual_hash:
+                    return {
+                        "valid": False, "entries": entries, "line": line_number,
+                        "error": "entry hash does not match",
+                    }
+                entries.append(entry)
+                previous_hash = claimed_hash
+    except (OSError, UnicodeError) as error:
+        return {
+            "valid": False, "entries": entries, "line": len(entries) + 1,
+            "error": f"could not read ledger: {error}",
+        }
+    if entries or AUDIT_HEAD_PATH.exists():
+        try:
+            head = AUDIT_HEAD_PATH.read_text(encoding="ascii").split()
+        except (OSError, UnicodeError):
+            head = []
+        expected_head = (
+            str(len(entries)),
+            entries[-1]["entry_hash"] if entries else AUDIT_GENESIS_HASH,
+        )
+        if tuple(head) != expected_head:
+            return {
+                "valid": False, "entries": entries, "line": len(entries) + 1,
+                "error": "saved chain head does not match the ledger length and hash",
+            }
+    return {"valid": True, "entries": entries, "line": None, "error": None}
+
+
+def _script_sha256(script: Path) -> str | None:
+    try:
+        return hashlib.sha256(script.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _audit_display_name(script: Path) -> str:
+    try:
+        return script.resolve().relative_to(Path(WORKSPACE_DIR).resolve()).as_posix()
+    except (OSError, RuntimeError, ValueError):
+        return script.name
+
+
+def _handle_audit_command() -> None:
+    result = verify_audit_ledger()
+    entries = result["entries"]
+    if result["valid"]:
+        CONSOLE.print(
+            f"[success]CHAIN VERIFIED[/success] · {len(entries)} total record(s)"
+        )
+    else:
+        CONSOLE.print(
+            f"[error]CHAIN INVALID at line {result['line']}: "
+            f"{result['error']}[/error]"
+        )
+    recent = entries[-10:]
+    if not recent:
+        CONSOLE.print("No audit records yet.")
+        return
+    table = Table(title="Recent audit records", show_lines=False, expand=True)
+    table.add_column("UTC")
+    table.add_column("Event")
+    table.add_column("Script")
+    table.add_column("SHA-256")
+    table.add_column("Exit", justify="right")
+    for entry in recent:
+        table.add_row(
+            str(entry["timestamp_utc"]),
+            str(entry["event"]),
+            redact_sensitive_output(str(entry["script"])),
+            str(entry["script_sha256"] or "unavailable")[:16],
+            "" if entry["exit_code"] is None else str(entry["exit_code"]),
+        )
+    CONSOLE.print(table)
+
+
 def _assistant_allowed_domains(assistant: Any) -> tuple[str, ...]:
     domains = getattr(assistant, "current_allowed_domains", None)
     if isinstance(domains, (tuple, list, set, frozenset)):
@@ -910,7 +1093,10 @@ def _resolve_save_target(filename: str) -> Path:
         raise AssistantError("Path traversal using `..` is not allowed.")
 
     workspace = os.path.abspath(WORKSPACE_DIR)
-    protected_names = ("main.py", "pyproject.toml", ".replit")
+    protected_names = (
+        "main.py", "pyproject.toml", ".replit",
+        "audit_ledger.jsonl", "audit_ledger.head",
+    )
     protected_paths = {
         os.path.abspath(os.path.join(workspace, name))
         for name in protected_names
@@ -1013,6 +1199,50 @@ def _resolve_load_target(filename: str) -> Path:
     return target
 
 
+def _resolve_tool_target(filename: str) -> Path:
+    """Resolve an existing Python script strictly inside the workspace."""
+    filename = filename.strip()
+    if not filename:
+        raise AssistantError("Usage: /tool <filename.py> [args...]")
+    if "\0" in filename:
+        raise AssistantError("The filename contains an invalid null character.")
+    if ".." in Path(filename).parts:
+        raise AssistantError("Path traversal using `..` is not allowed.")
+
+    workspace = Path(WORKSPACE_DIR).resolve()
+    requested = Path(filename)
+    candidate = requested if requested.is_absolute() else workspace / requested
+    candidates = [candidate]
+    if not candidate.exists() and candidate.suffix.lower() != ".py":
+        candidates.append(Path(f"{candidate}.py"))
+
+    target: Path | None = None
+    for possible in candidates:
+        try:
+            resolved = possible.resolve(strict=True)
+            resolved.relative_to(workspace)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        target = resolved
+        break
+    if target is None:
+        raise AssistantError(
+            "Tool scripts must exist and resolve inside the workspace."
+        )
+    if not target.is_file():
+        raise AssistantError("The tool target is not a regular file.")
+    if target.suffix.lower() != ".py":
+        raise AssistantError("Only Python files can be run with /tool.")
+
+    protected = {
+        (workspace / "main.py").resolve(),
+        (workspace / "guard_runner.py").resolve(),
+    }
+    if target in protected:
+        raise AssistantError("Refusing to run a protected CLI file.")
+    return target
+
+
 def _load_script(assistant: CodingAssistant, filename: str) -> None:
     target = _resolve_load_target(filename)
     try:
@@ -1072,7 +1302,8 @@ def _save_working_script(filename: str) -> None:
         raise AssistantError("The save target is not a regular file.")
 
     relative_name = os.path.relpath(target, WORKSPACE_DIR)
-    if target.exists():
+    confirmed_overwrite = target.exists()
+    if confirmed_overwrite:
         if not Confirm.ask(f"Overwrite {relative_name}?", default=False):
             CONSOLE.print(Panel(
                 Text(f"Kept the existing file unchanged: {relative_name}"),
@@ -1118,6 +1349,13 @@ def _save_working_script(filename: str) -> None:
         ) from None
     except OSError as error:
         raise AssistantError(f"Could not save {relative_name}: {error}") from None
+
+    if confirmed_overwrite:
+        _append_audit_entry(
+            "confirmed_save_overwrite",
+            relative_name,
+            hashlib.sha256(contents).hexdigest(),
+        )
 
     line_count = len(contents.splitlines())
     backup_line = (
@@ -1197,12 +1435,22 @@ def _ensure_spec_compliance(
     assistant: CodingAssistant, code: str
 ) -> str | None:
     """Validate and, within a fixed cap, repair a candidate before it is saved."""
+    _append_audit_entry(
+        "code_candidate",
+        SCRIPT_PATH.name,
+        hashlib.sha256(code.encode("utf-8")).hexdigest(),
+    )
     rules = getattr(assistant, "active_specs", [])
     if not isinstance(rules, list):
         rules = []
     violations = validate_script_specs(code, rules)
     repair_attempts = 0
     while violations:
+        _append_audit_entry(
+            "failed_spec_validation",
+            SCRIPT_PATH.name,
+            hashlib.sha256(code.encode("utf-8")).hexdigest(),
+        )
         CONSOLE.print(Panel(
             "\n".join(violations),
             title="SPEC VIOLATION",
@@ -1221,15 +1469,24 @@ def _ensure_spec_compliance(
             f"({repair_attempts}/{MAX_SPEC_REPAIRS})…"
         )
         code = _request_spec_fix(assistant, code, violations)
+        _append_audit_entry(
+            "code_candidate",
+            SCRIPT_PATH.name,
+            hashlib.sha256(code.encode("utf-8")).hexdigest(),
+        )
         violations = validate_script_specs(code, rules)
     return code
 
 
-def _run_script(
-    allowed_domains: tuple[str, ...] | None = None,
+def _run_guarded_script(
+    script_path: Path,
+    arguments: list[str],
+    allowed_domains: tuple[str, ...],
+    event: str,
 ) -> subprocess.CompletedProcess[str]:
-    if allowed_domains is None:
-        allowed_domains = configured_allowed_domains("")
+    script_path = script_path.resolve()
+    script_name = _audit_display_name(script_path)
+    script_hash = _script_sha256(script_path)
     CONSOLE.print(
         "[warning]This runs generated code on this workspace with your account's "
         "permissions. Subprocess secret isolation and output redaction are active: "
@@ -1240,8 +1497,10 @@ def _run_script(
     )
     try:
         result = subprocess.run(
-            [sys.executable, str(RUNNER_PATH), str(SCRIPT_PATH)],
-            cwd=SCRIPT_PATH.parent,
+            [
+                sys.executable, str(RUNNER_PATH), str(script_path), *arguments,
+            ],
+            cwd=WORKSPACE_DIR,
             text=True,
             capture_output=True,
             timeout=SCRIPT_TIMEOUT_SECONDS,
@@ -1252,6 +1511,7 @@ def _run_script(
                 if key in SCRIPT_ENV_ALLOWLIST
             } | {ALLOWED_DOMAINS_ENV: ",".join(allowed_domains)},
         )
+        _append_audit_entry(event, script_name, script_hash, result.returncode)
         result.stdout = redact_sensitive_output(result.stdout or "")
         result.stderr = redact_sensitive_output(result.stderr or "")
         return result
@@ -1262,6 +1522,7 @@ def _run_script(
             stdout = stdout.decode("utf-8", errors="replace")
         if isinstance(stderr, bytes):
             stderr = stderr.decode("utf-8", errors="replace")
+        _append_audit_entry(event, script_name, script_hash, 124)
         captured = redact_sensitive_output(
             "\n".join(part for part in (stdout, stderr) if part)
         )
@@ -1269,9 +1530,51 @@ def _run_script(
             f"Script exceeded the {SCRIPT_TIMEOUT_SECONDS}-second timeout.\n{captured}"
         ) from None
     except OSError as error:
+        _append_audit_entry(event, script_name, script_hash, 127)
         raise AssistantError(
             f"Could not run script: {redact_sensitive_output(str(error))}"
         ) from None
+
+
+def _run_script(
+    allowed_domains: tuple[str, ...] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if allowed_domains is None:
+        allowed_domains = configured_allowed_domains("")
+    return _run_guarded_script(
+        SCRIPT_PATH, [], allowed_domains, "run_execution"
+    )
+
+
+def _handle_tool_command(arguments: str) -> None:
+    try:
+        parsed = shlex.split(arguments)
+    except ValueError as error:
+        raise AssistantError(f"Could not parse /tool arguments: {error}") from None
+    if not parsed:
+        raise AssistantError("Usage: /tool <filename.py> [args...]")
+
+    target = _resolve_tool_target(parsed[0])
+    script_arguments = parsed[1:]
+    allowed_domains = configured_allowed_domains(" ".join(script_arguments))
+    result = _run_guarded_script(
+        target, script_arguments, allowed_domains, "tool_execution"
+    )
+    stdout = redact_sensitive_output(result.stdout or "")
+    stderr = redact_sensitive_output(result.stderr or "")
+    if stdout.strip():
+        CONSOLE.print(Panel(stdout.rstrip(), title="Tool output", border_style="cyan"))
+    if result.returncode == 0:
+        CONSOLE.print("[success]Tool finished successfully.[/success]")
+    else:
+        CONSOLE.print(Panel(
+            stderr.strip() or f"Process exited with status {result.returncode}.",
+            title=(
+                "Foundry-Guard policy block"
+                if _is_policy_block(stderr) else "Tool failed"
+            ),
+            border_style="error",
+        ))
 
 
 def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
@@ -1385,6 +1688,7 @@ def main() -> int:
         "Free-tier models only; provider quotas and rate limits apply.\n"
         "Foundry-Guard restricts Python network calls and workspace writes.\n"
         "Commands: /code <prompt>, /load <filename>, /save <filename>, "
+        "/tool <filename.py> [args...], /audit, "
         "/spec <rule>, /spec clear, /specs, /model, /context, "
         "/db [file.db] [tables|SELECT query], /clear, /help, /exit",
         title="Dolphin AI",
@@ -1450,6 +1754,19 @@ def main() -> int:
                     border_style="error",
                 ))
             continue
+        if command == "/tool":
+            try:
+                _handle_tool_command(argument)
+            except AssistantError as error:
+                CONSOLE.print(Panel(
+                    redact_sensitive_output(str(error)),
+                    title="Tool command",
+                    border_style="error",
+                ))
+            continue
+        if command == "/audit":
+            _handle_audit_command()
+            continue
         if command == "/db":
             try:
                 _handle_db_command(argument)
@@ -1469,6 +1786,10 @@ def main() -> int:
                 "the working script and context for the next code request · "
                 "[cyan]/save <filename>[/cyan] copies workspace_script.py into "
                 "the project (adds .py when missing; asks before overwrite) · "
+                "[cyan]/tool <filename.py> [args...][/cyan] runs a workspace Python "
+                "file through Foundry-Guard with isolated secrets · "
+                "[cyan]/audit[/cyan] verifies the full audit chain and shows up to "
+                "10 recent records · "
                 "[cyan]/spec <rule>[/cyan] adds a session rule "
                 "(contains:, not_contains:, def:, or plain text) · "
                 "[cyan]/spec clear[/cyan] clears rules · "

@@ -174,6 +174,57 @@ class RuntimeGuardTests(unittest.TestCase):
             self.assertIn("BLOCKED_FILE_WRITE:", result.stderr)
             self.assertFalse(outside.exists())
 
+    def test_runner_executes_selected_workspace_script_and_forwards_arguments(self):
+        with tempfile.TemporaryDirectory() as temporary_root:
+            workspace = Path(temporary_root)
+            runner = workspace / "guard_runner.py"
+            script = workspace / "selected.py"
+            shutil.copy2(Path(guard_runner.__file__), runner)
+            script.write_text(
+                "import sys\nprint(repr(sys.argv[1:]))\n", encoding="utf-8"
+            )
+
+            result = subprocess.run(
+                [sys.executable, str(runner), str(script), "two words", "third"],
+                cwd=workspace,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                env={"PATH": os.environ.get("PATH", "")},
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("['two words', 'third']", result.stdout)
+
+    def test_runner_blocks_writes_to_the_audit_ledger(self):
+        with tempfile.TemporaryDirectory() as temporary_root:
+            workspace = Path(temporary_root)
+            runner = workspace / "guard_runner.py"
+            script = workspace / "selected.py"
+            ledger = workspace / "audit_ledger.jsonl"
+            ledger.write_text("keep this record\n", encoding="utf-8")
+            shutil.copy2(Path(guard_runner.__file__), runner)
+            script.write_text(
+                "from pathlib import Path\n"
+                "Path('audit_ledger.jsonl').write_text('tampered\\n')\n",
+                encoding="utf-8",
+            )
+
+            result = subprocess.run(
+                [sys.executable, str(runner), str(script)],
+                cwd=workspace,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                env={"PATH": os.environ.get("PATH", "")},
+            )
+
+            self.assertEqual(result.returncode, 77)
+            self.assertIn("BLOCKED_FILE_WRITE:", result.stderr)
+            self.assertEqual(ledger.read_text(encoding="utf-8"), "keep this record\n")
+
 
 class AllowedDomainSelectionTests(unittest.TestCase):
     def test_prompt_and_configured_baseline_domains_form_run_allowlist(self):
