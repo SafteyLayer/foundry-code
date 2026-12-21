@@ -1,5 +1,7 @@
+import io
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -424,6 +426,178 @@ class RuntimeIsolationTests(unittest.TestCase):
                 "meta-llama/llama-3.3-70b-instruct:free",
             ),
         )
+
+
+class DatabaseCommandTests(unittest.TestCase):
+    def _make_database(self, workspace: Path, name: str = "hl_funding.db") -> Path:
+        database = workspace / name
+        with sqlite3.connect(database) as connection:
+            connection.execute(
+                "CREATE TABLE funding (id INTEGER PRIMARY KEY, token TEXT)"
+            )
+            connection.executemany(
+                "INSERT INTO funding (token) VALUES (?)",
+                [(f"token-{index}",) for index in range(30)],
+            )
+        return database
+
+    def test_tables_show_schema_and_row_count_for_default_and_selected_db(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            self._make_database(workspace)
+            self._make_database(workspace, "other.sqlite")
+            output = io.StringIO()
+            console = main.Console(file=output, width=100, color_system=None)
+            with (
+                patch.object(main, "WORKSPACE_DIR", directory),
+                patch.object(main, "CONSOLE", console),
+            ):
+                main._handle_db_command("")
+                main._handle_db_command("other.sqlite tables")
+
+            rendered = output.getvalue()
+            self.assertIn("funding", rendered)
+            self.assertIn("id, token", rendered)
+            self.assertIn("30", rendered)
+            self.assertEqual(rendered.count("Database tables"), 2)
+
+    def test_query_output_is_aligned_and_capped_at_25_rows_by_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._make_database(Path(directory))
+            output = io.StringIO()
+            console = main.Console(file=output, width=100, color_system=None)
+            with (
+                patch.object(main, "WORKSPACE_DIR", directory),
+                patch.object(main, "CONSOLE", console),
+            ):
+                main._handle_db_command(
+                    "SELECT id, token FROM funding ORDER BY id"
+                )
+
+            rendered = output.getvalue()
+            self.assertIn("Query results", rendered)
+            self.assertIn("token-0", rendered)
+            self.assertIn("token-24", rendered)
+            self.assertNotIn("token-25", rendered)
+            self.assertIn("first 25 rows", rendered)
+            self.assertRegex(rendered, r"\bid\b.*\btoken\b")
+
+    def test_select_with_limit_honors_requested_result_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self._make_database(Path(directory))
+            output = io.StringIO()
+            console = main.Console(file=output, width=100, color_system=None)
+            with (
+                patch.object(main, "WORKSPACE_DIR", directory),
+                patch.object(main, "CONSOLE", console),
+            ):
+                main._handle_db_command(
+                    "SELECT id FROM funding ORDER BY id LIMIT 27"
+                )
+            rendered = output.getvalue()
+            self.assertIn("27", rendered)
+            self.assertNotIn("first 25 rows", rendered)
+
+    def test_write_ddl_and_multiple_statements_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = self._make_database(Path(directory))
+            with patch.object(main, "WORKSPACE_DIR", directory):
+                for query in (
+                    "DELETE FROM funding",
+                    "WITH rows AS (SELECT * FROM funding) DELETE FROM funding",
+                    "CREATE TABLE injected (value TEXT)",
+                    "PRAGMA user_version",
+                    "SELECT * FROM funding; DELETE FROM funding",
+                ):
+                    with self.subTest(query=query):
+                        with self.assertRaises(main.AssistantError):
+                            main._display_database_query(database, query)
+
+            with sqlite3.connect(database) as connection:
+                self.assertEqual(
+                    connection.execute("SELECT COUNT(*) FROM funding").fetchone()[0],
+                    30,
+                )
+
+    def test_database_resolution_rejects_traversal_external_and_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            outside = root / "outside.db"
+            sqlite3.connect(outside).close()
+            (workspace / "linked.db").symlink_to(outside)
+            with patch.object(main, "WORKSPACE_DIR", str(workspace)):
+                for filename in ("../outside.db", str(outside), "linked.db"):
+                    with self.subTest(filename=filename):
+                        with self.assertRaises(main.AssistantError):
+                            main._resolve_database_target(filename)
+
+    def test_database_output_is_redacted(self):
+        secret = "database-secret-value-789"
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "hl_funding.db"
+            with sqlite3.connect(database) as connection:
+                connection.execute("CREATE TABLE records (value TEXT)")
+                connection.execute("INSERT INTO records VALUES (?)", (secret,))
+            output = io.StringIO()
+            console = main.Console(file=output, width=100, color_system=None)
+            with (
+                patch.object(main, "WORKSPACE_DIR", directory),
+                patch.object(main, "CONSOLE", console),
+                patch.dict(os.environ, {"DATABASE_SECRET": secret}, clear=True),
+            ):
+                main._handle_db_command("SELECT value FROM records")
+
+            self.assertNotIn(secret, output.getvalue())
+            self.assertIn("[redacted]", output.getvalue())
+
+    def test_displayed_database_errors_are_redacted(self):
+        secret = "database-error-secret-789"
+        with tempfile.TemporaryDirectory() as directory:
+            with sqlite3.connect(Path(directory) / "hl_funding.db") as connection:
+                connection.execute("CREATE TABLE records (id INTEGER)")
+            output = io.StringIO()
+            console = main.Console(file=output, width=100, color_system=None)
+            with (
+                patch.object(main, "WORKSPACE_DIR", directory),
+                patch.object(main, "CONSOLE", console),
+                patch.dict(
+                    os.environ,
+                    {
+                        "GEMINI_API_KEY": "gemini-test-key",
+                        "DATABASE_SECRET": secret,
+                    },
+                    clear=True,
+                ),
+                patch.object(main.Prompt, "ask", side_effect=[
+                    f'/db SELECT "{secret}" FROM records', "/exit"
+                ]),
+                patch.object(main.CodingAssistant, "respond") as respond,
+            ):
+                self.assertEqual(main.main(), 0)
+
+            self.assertNotIn(secret, output.getvalue())
+            self.assertIn("[redacted]", output.getvalue())
+            respond.assert_not_called()
+
+    def test_db_command_is_local_and_documented(self):
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "gemini-test-key"}, clear=True),
+            patch.object(main.Prompt, "ask", side_effect=[
+                "/db tables", "/help", "/exit"
+            ]),
+            patch.object(main, "_handle_db_command") as handle_db,
+            patch.object(main.CodingAssistant, "respond") as respond,
+            patch.object(main.CONSOLE, "print") as console_print,
+        ):
+            self.assertEqual(main.main(), 0)
+
+        handle_db.assert_called_once_with("tables")
+        respond.assert_not_called()
+        output = "\n".join(str(args[0]) for args, _ in console_print.call_args_list)
+        self.assertIn("/db [file.db]", output)
+        self.assertIn("/db [file.db] tables", output)
 
 
 class ScriptSpecTests(unittest.TestCase):

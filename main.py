@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+from contextlib import closing
 import json
 import keyword
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import urllib.error
@@ -19,6 +21,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
+from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
 
@@ -66,6 +69,8 @@ MAX_CONTEXT_TURNS = 6
 MAX_CONTEXT_TOKENS = 6000
 MAX_HISTORY_CONTENT_CHARS = 1500
 MAX_LOAD_CHARS = 25_000
+DEFAULT_DATABASE_NAME = "hl_funding.db"
+DEFAULT_DATABASE_ROW_LIMIT = 25
 HISTORY_TRUNCATION_MARKER = "... [truncated in history]"
 BASELINE_ALLOWED_DOMAINS = ("api.hyperliquid.xyz", "api.coingecko.com")
 BASELINE_DOMAINS_ENV = "FOUNDRY_GUARD_BASELINE_DOMAINS"
@@ -258,6 +263,242 @@ def redact_sensitive_output(text: str) -> str:
     if workspace_path:
         text = text.replace(workspace_path, "[workspace]")
     return text
+
+
+def _first_sql_keyword(query: str) -> str:
+    """Return the first SQL keyword after leading whitespace and comments."""
+    position = 0
+    while position < len(query):
+        while position < len(query) and query[position].isspace():
+            position += 1
+        if query.startswith("--", position):
+            newline = query.find("\n", position + 2)
+            if newline == -1:
+                return ""
+            position = newline + 1
+            continue
+        if query.startswith("/*", position):
+            end_comment = query.find("*/", position + 2)
+            if end_comment == -1:
+                return ""
+            position = end_comment + 2
+            continue
+        break
+    match = re.match(r"[A-Za-z]+", query[position:])
+    return match.group(0).upper() if match else ""
+
+
+def _has_top_level_limit(query: str) -> bool:
+    """Check for a LIMIT keyword outside quoted strings and nested expressions."""
+    position = 0
+    depth = 0
+    quote: str | None = None
+    while position < len(query):
+        character = query[position]
+        following = query[position + 1] if position + 1 < len(query) else ""
+        if quote:
+            if character == quote:
+                if following == quote and quote in {"'", '"', "`"}:
+                    position += 2
+                    continue
+                quote = None
+            elif character == "]" and quote == "[":
+                quote = None
+            position += 1
+            continue
+        if character in {"'", '"', "`"}:
+            quote = character
+            position += 1
+            continue
+        if character == "[":
+            quote = "["
+            position += 1
+            continue
+        if character == "-" and following == "-":
+            newline = query.find("\n", position + 2)
+            if newline == -1:
+                return False
+            position = newline + 1
+            continue
+        if character == "/" and following == "*":
+            end_comment = query.find("*/", position + 2)
+            if end_comment == -1:
+                return False
+            position = end_comment + 2
+            continue
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and character.isalpha():
+            match = re.match(r"[A-Za-z]+", query[position:])
+            if match and match.group(0).upper() == "LIMIT":
+                before = query[position - 1] if position else ""
+                after_index = position + len(match.group(0))
+                after = query[after_index] if after_index < len(query) else ""
+                if not (before.isalnum() or before == "_") and not (
+                    after.isalnum() or after == "_"
+                ):
+                    return True
+                position = after_index
+                continue
+        position += 1
+    return False
+
+
+def _resolve_database_target(filename: str) -> Path:
+    """Resolve a SQLite database file without allowing workspace escape."""
+    filename = filename.strip()
+    if not filename or "\0" in filename:
+        raise AssistantError("A valid workspace database filename is required.")
+
+    workspace = Path(WORKSPACE_DIR).resolve()
+    requested = Path(filename)
+    candidate = requested if requested.is_absolute() else workspace / requested
+    try:
+        target = candidate.resolve(strict=True)
+        target.relative_to(workspace)
+    except (OSError, RuntimeError, ValueError):
+        raise AssistantError(
+            "Database files must exist and resolve inside the workspace."
+        ) from None
+    if not target.is_file():
+        raise AssistantError("The database target is not a regular file.")
+    return target
+
+
+def _open_read_only_database(database_path: Path) -> sqlite3.Connection:
+    """Open an existing database in SQLite read-only URI mode."""
+    try:
+        return sqlite3.connect(f"{database_path.as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error as error:
+        raise AssistantError(f"Could not open the SQLite database: {error}") from None
+
+
+def _display_database_tables(database_path: Path) -> None:
+    try:
+        with closing(_open_read_only_database(database_path)) as connection:
+            tables = connection.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+                "ORDER BY name"
+            ).fetchall()
+            table = Table(title="Database tables", show_lines=False, expand=True)
+            table.add_column("Table")
+            table.add_column("Columns")
+            table.add_column("Rows", justify="right")
+            for (name,) in tables:
+                escaped_name = name.replace('"', '""')
+                columns = connection.execute(
+                    f'PRAGMA table_info("{escaped_name}")'
+                ).fetchall()
+                column_names = ", ".join(str(column[1]) for column in columns)
+                quoted_name = '"' + escaped_name + '"'
+                row_count = connection.execute(
+                    f"SELECT COUNT(*) FROM {quoted_name}"
+                ).fetchone()[0]
+                table.add_row(
+                    Text(redact_sensitive_output(str(name))),
+                    Text(redact_sensitive_output(column_names)),
+                    Text(redact_sensitive_output(str(row_count))),
+                )
+    except sqlite3.Error as error:
+        raise AssistantError(f"Could not inspect the SQLite database: {error}") from None
+
+    if not tables:
+        CONSOLE.print("No user tables found.")
+    else:
+        CONSOLE.print(table)
+
+
+def _display_database_query(database_path: Path, query: str) -> None:
+    if _first_sql_keyword(query) not in {"SELECT", "WITH"}:
+        raise AssistantError("Only read-only SELECT or WITH queries are allowed.")
+
+    allowed_actions = {
+        sqlite3.SQLITE_SELECT,
+        sqlite3.SQLITE_READ,
+        sqlite3.SQLITE_FUNCTION,
+    }
+    if hasattr(sqlite3, "SQLITE_RECURSIVE"):
+        allowed_actions.add(sqlite3.SQLITE_RECURSIVE)
+
+    try:
+        with closing(_open_read_only_database(database_path)) as connection:
+            connection.set_authorizer(
+                lambda action, _arg1, _arg2, _database, _trigger:
+                sqlite3.SQLITE_OK if action in allowed_actions
+                else sqlite3.SQLITE_DENY
+            )
+            cursor = connection.execute(query)
+            headers = [description[0] for description in cursor.description or ()]
+            query_has_limit = _has_top_level_limit(query)
+            rows = (
+                cursor.fetchall()
+                if query_has_limit
+                else cursor.fetchmany(DEFAULT_DATABASE_ROW_LIMIT + 1)
+            )
+    except sqlite3.Error as error:
+        raise AssistantError(f"Database query failed: {error}") from None
+
+    truncated = (
+        not query_has_limit
+        and len(rows) > DEFAULT_DATABASE_ROW_LIMIT
+    )
+    if not query_has_limit:
+        rows = rows[:DEFAULT_DATABASE_ROW_LIMIT]
+    table = Table(title="Query results", show_lines=False, expand=True)
+    for header in headers:
+        table.add_column(Text(redact_sensitive_output(str(header))))
+    for row in rows:
+        table.add_row(*(
+            Text(redact_sensitive_output(
+                "NULL" if value is None
+                else value.hex() if isinstance(value, bytes)
+                else str(value)
+            ))
+            for value in row
+        ))
+    if headers:
+        CONSOLE.print(table)
+    if truncated:
+        CONSOLE.print(
+            f"Showing the first {DEFAULT_DATABASE_ROW_LIMIT} rows; "
+            "add a LIMIT clause to choose a different result size."
+        )
+
+
+def _handle_db_command(arguments: str) -> None:
+    """Inspect a workspace SQLite database or execute one read-only query."""
+    arguments = arguments.strip()
+    if not arguments or arguments.lower() == "tables":
+        _display_database_tables(
+            _resolve_database_target(DEFAULT_DATABASE_NAME)
+        )
+        return
+
+    match = re.match(r"^(\S+)(?:\s+(.*))?$", arguments, re.DOTALL)
+    assert match is not None
+    first_argument, remainder = match.group(1), match.group(2) or ""
+    is_database_filename = first_argument.lower().endswith(
+        (".db", ".sqlite", ".sqlite3")
+    )
+    if is_database_filename:
+        database_path = _resolve_database_target(first_argument)
+        if not remainder.strip():
+            raise AssistantError(
+                "Usage: /db <file.db> tables or /db <file.db> <SELECT query>"
+            )
+        query_or_action = remainder.strip()
+        if query_or_action.lower() == "tables":
+            _display_database_tables(database_path)
+        else:
+            _display_database_query(database_path, query_or_action)
+        return
+
+    _display_database_query(
+        _resolve_database_target(DEFAULT_DATABASE_NAME), arguments
+    )
 
 
 def _usage_count(usage: dict[str, Any], *keys: str) -> int | None:
@@ -1145,7 +1386,7 @@ def main() -> int:
         "Foundry-Guard restricts Python network calls and workspace writes.\n"
         "Commands: /code <prompt>, /load <filename>, /save <filename>, "
         "/spec <rule>, /spec clear, /specs, /model, /context, "
-        "/clear, /help, /exit",
+        "/db [file.db] [tables|SELECT query], /clear, /help, /exit",
         title="Dolphin AI",
         border_style="cyan",
     ))
@@ -1209,6 +1450,16 @@ def main() -> int:
                     border_style="error",
                 ))
             continue
+        if command == "/db":
+            try:
+                _handle_db_command(argument)
+            except AssistantError as error:
+                CONSOLE.print(Panel(
+                    redact_sensitive_output(str(error)),
+                    title="Database command",
+                    border_style="error",
+                ))
+            continue
         if command == "/help":
             CONSOLE.print(
                 "Commands: [cyan]/model[/cyan] · "
@@ -1223,6 +1474,10 @@ def main() -> int:
                 "[cyan]/spec clear[/cyan] clears rules · "
                 "[cyan]/specs[/cyan] lists active rules · "
                 "[cyan]/context[/cyan] shows retained history and limits · "
+                "[cyan]/db [file.db] tables[/cyan] lists workspace SQLite "
+                "tables, columns, and row counts · "
+                "[cyan]/db [file.db] <SELECT|WITH query>[/cyan] runs a "
+                "read-only query (25 rows by default) · "
                 "[cyan]/clear[/cyan] · [cyan]/exit[/cyan]\n"
                 "Automatic code mode requires a programming keyword and an action "
                 "verb; other questions get conversational answers.\n"
