@@ -60,31 +60,27 @@ SCRIPT_ENV_ALLOWLIST = {
 }
 
 PROVIDERS = {
+    "gemini": {
+        "key": "GEMINI_API_KEY",
+        "default_model": "gemini-2.5-flash",
+        "endpoint": (
+            "https://generativelanguage.googleapis.com/v1beta/openai/"
+            "chat/completions"
+        ),
+    },
     "openrouter": {
         "key": "OPENROUTER_API_KEY",
-        "default_model": "anthropic/claude-sonnet-4",
+        "default_model": "qwen/qwen-2.5-coder-32b-instruct:free",
         "endpoint": "https://openrouter.ai/api/v1/chat/completions",
     },
-    "openai": {
-        "key": "OPENAI_API_KEY",
-        "default_model": "gpt-4o",
-        "endpoint": "https://api.openai.com/v1/chat/completions",
-    },
-    "anthropic": {
-        "key": "ANTHROPIC_API_KEY",
-        "default_model": "claude-sonnet-4-20250514",
-        "endpoint": "https://api.anthropic.com/v1/messages",
-    },
 }
-PROVIDER_ORDER = ("openrouter", "openai", "anthropic")
-
-# USD per million input/output tokens. Displayed totals are estimates; actual
-# billing can differ by provider, model version, and cached-token treatment.
-MODEL_PRICES = {
-    "gpt-4o": (2.50, 10.00),
-    "claude-sonnet-4": (3.00, 15.00),
-    "claude-3.5-sonnet": (3.00, 15.00),
-    "claude-opus-4": (15.00, 75.00),
+PROVIDER_ORDER = ("gemini", "openrouter")
+FREE_MODELS = {
+    "gemini": ("gemini-2.5-flash",),
+    "openrouter": (
+        "qwen/qwen-2.5-coder-32b-instruct:free",
+        "meta-llama/llama-3.3-70b-instruct:free",
+    ),
 }
 
 
@@ -134,16 +130,13 @@ class CodingAssistant:
         self.model = PROVIDERS[self.provider]["default_model"] if self.provider else ""
         self.total_input_tokens = 0
         self.total_output_tokens = 0
-        self.known_cost_usd = 0.0
-        self.cost_unknown_calls = 0
         self._last_request_is_code = False
 
     def ensure_configured(self) -> None:
         if not self.keys:
             raise AssistantError(
-                "No supported API key is configured. Add OPENROUTER_API_KEY, "
-                "OPENAI_API_KEY, or ANTHROPIC_API_KEY to the Replit Secrets tool, "
-                "then restart this CLI."
+                "No free-tier API key is configured. Add GEMINI_API_KEY or "
+                "OPENROUTER_API_KEY to Replit Secrets, then restart this CLI."
             )
 
     def available_providers(self) -> list[str]:
@@ -157,60 +150,66 @@ class CodingAssistant:
         if ":" not in selection:
             raise AssistantError(
                 "Use `/model provider:model-id`, for example "
-                "`/model openai:gpt-4o` or "
-                "`/model openrouter:anthropic/claude-sonnet-4`."
+                "`/model gemini:gemini-2.5-flash` or "
+                "`/model openrouter:qwen/qwen-2.5-coder-32b-instruct:free`."
             )
         provider, model = selection.split(":", 1)
         provider, model = provider.lower().strip(), model.strip()
         if provider not in PROVIDERS:
             raise AssistantError(f"Unknown provider: {provider}")
         if provider not in self.keys:
-            raise AssistantError(f"No API key is configured for {provider}.")
+            raise AssistantError(
+                f"No {PROVIDERS[provider]['key']} is configured for {provider}."
+            )
         if not model:
             raise AssistantError("A model ID is required.")
+        if not _is_free_model(provider, model):
+            raise AssistantError(
+                "Only the configured free-tier models are enabled to prevent "
+                "accidental paid API usage."
+            )
         self.provider, self.model = provider, model
         CONSOLE.print(f"Using [success]{provider}:{model}[/success]")
 
     def show_models(self) -> None:
-        CONSOLE.print("\n[bold]Available providers[/bold]")
-        for provider in self.available_providers():
-            current = " (active)" if provider == self.provider else ""
-            CONSOLE.print(
-                f"  {provider}: default {PROVIDERS[provider]['default_model']}{current}"
-            )
+        CONSOLE.print("\n[bold]Free-tier models[/bold]")
+        for provider in PROVIDER_ORDER:
+            for model in FREE_MODELS[provider]:
+                current = (
+                    " (active)"
+                    if provider == self.provider and model == self.model else ""
+                )
+                key_status = (
+                    "key ready" if provider in self.keys
+                    else f"requires {PROVIDERS[provider]['key']}"
+                )
+                CONSOLE.print(
+                    f"  {provider}:{model} — $0.00 (Free Tier), "
+                    f"{key_status}{current}"
+                )
         CONSOLE.print(
             "Switch with [cyan]/model provider:model-id[/cyan] "
-            "(example: /model openai:gpt-4o).\n"
+            "(choose one of the listed free-tier models). Provider quotas and "
+            "availability can change.\n"
         )
 
     def _request(self, provider: str, model: str) -> Completion:
         config = PROVIDERS[provider]
         key = self.keys[provider]
-        headers = {"Content-Type": "application/json"}
-        if provider == "anthropic":
-            headers.update({
-                "x-api-key": key,
-                "anthropic-version": "2023-06-01",
-            })
-            payload: dict[str, Any] = {
-                "model": model,
-                "max_tokens": 4096,
-                "temperature": 0.2 if self._last_request_is_code else 0.7,
-                "system": SYSTEM_PROMPT,
-                "messages": self.messages,
-            }
-        else:
-            headers["Authorization"] = f"Bearer {key}"
-            if provider == "openrouter":
-                headers["HTTP-Referer"] = "https://replit.com/"
-                headers["X-Title"] = "Dolphin AI Coding Assistant"
-            payload = {
-                "model": model,
-                "messages": [{"role": "system", "content": SYSTEM_PROMPT}]
-                + self.messages,
-                "max_tokens": 4096,
-                "temperature": 0.2 if self._last_request_is_code else 0.7,
-            }
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {key}",
+        }
+        if provider == "openrouter":
+            headers["HTTP-Referer"] = "https://replit.com/"
+            headers["X-Title"] = "Dolphin AI Coding Assistant"
+        payload = {
+            "model": model,
+            "messages": [{"role": "system", "content": SYSTEM_PROMPT}]
+            + self.messages,
+            "max_tokens": 4096,
+            "temperature": 0.2 if self._last_request_is_code else 0.7,
+        }
 
         request = urllib.request.Request(
             config["endpoint"],
@@ -236,24 +235,14 @@ class CodingAssistant:
 
         try:
             usage = data.get("usage") or {}
-            if provider == "anthropic":
-                content = data.get("content", [])
-                text = "\n".join(
-                    block.get("text", "")
-                    for block in content
-                    if block.get("type") == "text"
-                ).strip()
-                input_tokens = _usage_count(usage, "input_tokens")
-                output_tokens = _usage_count(usage, "output_tokens")
-            else:
-                choice = data["choices"][0]
-                text = choice["message"]["content"]
-                if not isinstance(text, str):
-                    raise TypeError("message content was not text")
-                input_tokens = _usage_count(usage, "prompt_tokens", "input_tokens")
-                output_tokens = _usage_count(
-                    usage, "completion_tokens", "output_tokens"
-                )
+            choice = data["choices"][0]
+            text = choice["message"]["content"]
+            if not isinstance(text, str):
+                raise TypeError("message content was not text")
+            input_tokens = _usage_count(usage, "prompt_tokens", "input_tokens")
+            output_tokens = _usage_count(
+                usage, "completion_tokens", "output_tokens"
+            )
         except (KeyError, IndexError, TypeError, AttributeError) as error:
             raise AssistantError(f"{provider} returned an unexpected response: {error}") from None
         if not text:
@@ -262,18 +251,22 @@ class CodingAssistant:
 
     def complete(self, *, is_code: bool) -> Completion:
         self._last_request_is_code = is_code
-        ordered = [self.provider] + [
-            name for name in PROVIDER_ORDER if name != self.provider
-        ]
-        errors: list[str] = []
-        for provider in ordered:
-            if provider not in self.keys:
+        candidates = [(self.provider, self.model)]
+        candidates.extend(
+            (self.provider, model)
+            for model in FREE_MODELS[self.provider]
+            if model != self.model
+        )
+        for provider in PROVIDER_ORDER:
+            if provider == self.provider or provider not in self.keys:
                 continue
-            model = (
-                self.model
-                if provider == self.provider
-                else PROVIDERS[provider]["default_model"]
-            )
+            candidates.extend((provider, model) for model in FREE_MODELS[provider])
+        errors: list[str] = []
+        tried: set[tuple[str, str]] = set()
+        for provider, model in candidates:
+            if provider not in self.keys or (provider, model) in tried:
+                continue
+            tried.add((provider, model))
             try:
                 with CONSOLE.status(
                     f"Contacting {provider} ({model})…",
@@ -285,30 +278,22 @@ class CodingAssistant:
                     CONSOLE.print(
                         f"[warning]Fallback used {provider}:{model}[/warning]"
                     )
-                    self.provider, self.model = provider, model
+                elif model != self.model:
+                    CONSOLE.print(f"[warning]Fallback model used: {model}[/warning]")
+                self.provider, self.model = provider, model
                 self._record_usage(completion)
                 return completion
             except AssistantError as error:
-                errors.append(f"{provider}: {error}")
-        raise AssistantError("All configured providers failed:\n" + "\n".join(errors))
+                errors.append(f"{provider}:{model}: {error}")
+        raise AssistantError(
+            "All configured free-tier models failed:\n" + "\n".join(errors)
+        )
 
     def _record_usage(self, completion: Completion) -> None:
         if completion.input_tokens is not None:
             self.total_input_tokens += completion.input_tokens
         if completion.output_tokens is not None:
             self.total_output_tokens += completion.output_tokens
-        price = _model_price(completion.model)
-        if (
-            price is not None
-            and completion.input_tokens is not None
-            and completion.output_tokens is not None
-        ):
-            self.known_cost_usd += (
-                completion.input_tokens * price[0]
-                + completion.output_tokens * price[1]
-            ) / 1_000_000
-        else:
-            self.cost_unknown_calls += 1
 
         input_label = (
             str(completion.input_tokens)
@@ -323,14 +308,9 @@ class CodingAssistant:
             f"output {output_label} · [info]session:[/info] "
             f"{self.total_input_tokens} in / {self.total_output_tokens} out"
         )
-        cost_note = (
-            f" + {self.cost_unknown_calls} call(s) with unpriced/missing usage"
-            if self.cost_unknown_calls else ""
-        )
         CONSOLE.print(
-            f"[info]Estimated session cost for priced calls:[/info] "
-            f"${self.known_cost_usd:.6f}{cost_note} "
-            "(provider billing may differ)"
+            "[success]Cost this call: $0.00 (Free Tier) · "
+            "estimated session cost: $0.00 (Free Tier)[/success]"
         )
 
     def respond(self, text: str, *, is_code: bool) -> Completion:
@@ -350,12 +330,12 @@ class CodingAssistant:
         )
 
 
-def _model_price(model: str) -> tuple[float, float] | None:
-    lowered = model.lower()
-    for known_model, price in MODEL_PRICES.items():
-        if known_model in lowered:
-            return price
-    return None
+def _is_free_model(provider: str, model: str) -> bool:
+    if provider == "gemini":
+        return model == "gemini-2.5-flash"
+    if provider == "openrouter":
+        return model.endswith(":free")
+    return False
 
 
 def _save_code(code: str) -> None:
@@ -486,6 +466,7 @@ def main() -> int:
     CONSOLE.print(Panel(
         "API-backed Python coding assistant\n"
         f"Active model: [bold]{assistant.provider}:{assistant.model}[/bold]\n"
+        "Free-tier models only; provider quotas and rate limits apply.\n"
         "Commands: /model, /clear, /help, /exit",
         title="Dolphin AI",
         border_style="cyan",
@@ -517,6 +498,9 @@ def main() -> int:
                 "Commands: [cyan]/model[/cyan] · "
                 "[cyan]/model provider:model-id[/cyan] · "
                 "[cyan]/clear[/cyan] · [cyan]/exit[/cyan]\n"
+                "Free models: gemini:gemini-2.5-flash, "
+                "openrouter:qwen/qwen-2.5-coder-32b-instruct:free, "
+                "openrouter:meta-llama/llama-3.3-70b-instruct:free.\n"
                 "Code requests are saved to workspace_script.py. Review code before "
                 "choosing Run."
             )
