@@ -1,4 +1,4 @@
-run = "python main.py"
+run = "python start.py"
 modules = ["python-3.11"]
 
 [nix]
@@ -20,15 +20,15 @@ author = "agent"
 
 [[workflows.workflow.tasks]]
 task = "workflow.run"
-args = "Run Dolphin AI"
+args = "Interactive Launcher"
 
 [[workflows.workflow]]
-name = "Run Dolphin AI"
+name = "Interactive Launcher"
 author = "agent"
 
 [[workflows.workflow.tasks]]
 task = "shell.exec"
-args = "python main.py"
+args = "python start.py"
 
 [workflows.workflow.metadata]
 outputType = "console"
