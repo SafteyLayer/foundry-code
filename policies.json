@@ -42,5 +42,13 @@
       "hl_funding.db-*"
     ],
     "allow_subprocess": true
+  },
+  "backtest_signals.py": {
+    "domains": [],
+    "write_paths": [
+      "hl_funding.db",
+      "hl_funding.db-*"
+    ],
+    "allow_subprocess": false
   }
 }

@@ -22,7 +22,6 @@ def detect_signals(db_path):
     conn.commit()
 
     # Get the latest two distinct timestamps per coin to compare latest vs immediately preceding
-    # We use window functions to rank timestamps descending per coin
     query = """
         WITH ranked AS (
             SELECT 
@@ -97,9 +96,118 @@ def save_alerts(db_path, alerts):
     conn.close()
 
 
+def evaluate_outcomes(db_path, signal_type_filter=None):
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+
+    # Query alerts and join with funding_snapshots at +1h (+3600s), +4h (+14400s), and +24h (+86400s)
+    # using closest timestamp within a +/-15 minute (900 seconds) window via strftime('%s', ...)
+    base_query = """
+        SELECT 
+            a.timestamp_utc,
+            a.coin,
+            a.signal_type,
+            a.mark_px,
+            (
+                SELECT p.mark_px FROM funding_snapshots p
+                WHERE p.coin = a.coin
+                  AND abs(strftime('%s', p.timestamp_utc) - (strftime('%s', a.timestamp_utc) + 3600)) <= 900
+                ORDER BY abs(strftime('%s', p.timestamp_utc) - (strftime('%s', a.timestamp_utc) + 3600)) ASC
+                LIMIT 1
+            ) AS px_1h,
+            (
+                SELECT p.mark_px FROM funding_snapshots p
+                WHERE p.coin = a.coin
+                  AND abs(strftime('%s', p.timestamp_utc) - (strftime('%s', a.timestamp_utc) + 14400)) <= 900
+                ORDER BY abs(strftime('%s', p.timestamp_utc) - (strftime('%s', a.timestamp_utc) + 14400)) ASC
+                LIMIT 1
+            ) AS px_4h,
+            (
+                SELECT p.mark_px FROM funding_snapshots p
+                WHERE p.coin = a.coin
+                  AND abs(strftime('%s', p.timestamp_utc) - (strftime('%s', a.timestamp_utc) + 86400)) <= 900
+                ORDER BY abs(strftime('%s', p.timestamp_utc) - (strftime('%s', a.timestamp_utc) + 86400)) ASC
+                LIMIT 1
+            ) AS px_24h
+        FROM alerts a
+    """
+
+    if signal_type_filter:
+        base_query += " WHERE a.signal_type = ?"
+        cursor.execute(base_query, (signal_type_filter,))
+    else:
+        cursor.execute(base_query)
+
+    rows = cursor.fetchall()
+    conn.close()
+
+    results = []
+    for row in rows:
+        ts, coin, signal_type, entry_px, px_1h, px_4h, px_24h = row
+        
+        ret_1h = ((px_1h - entry_px) / entry_px * 100.0) if px_1h is not None else None
+        ret_4h = ((px_4h - entry_px) / entry_px * 100.0) if px_4h is not None else None
+        ret_24h = ((px_24h - entry_px) / entry_px * 100.0) if px_24h is not None else None
+
+        results.append({
+            "timestamp_utc": ts,
+            "coin": coin,
+            "signal_type": signal_type,
+            "entry_px": entry_px,
+            "ret_1h": ret_1h,
+            "ret_4h": ret_4h,
+            "ret_24h": ret_24h
+        })
+
+    # Group and aggregate by signal_type
+    summary = {}
+    for r in results:
+        sig = r["signal_type"]
+        if sig not in summary:
+            summary[sig] = {
+                "count": 0,
+                "sum_1h": 0.0, "count_1h": 0,
+                "sum_4h": 0.0, "count_4h": 0,
+                "sum_24h": 0.0, "count_24h": 0
+            }
+        
+        summary[sig]["count"] += 1
+        if r["ret_1h"] is not None:
+            summary[sig]["sum_1h"] += r["ret_1h"]
+            summary[sig]["count_1h"] += 1
+        if r["ret_4h"] is not None:
+            summary[sig]["sum_4h"] += r["ret_4h"]
+            summary[sig]["count_4h"] += 1
+        if r["ret_24h"] is not None:
+            summary[sig]["sum_24h"] += r["ret_24h"]
+            summary[sig]["count_24h"] += 1
+
+    print("\n" + "=" * 80)
+    print(f"BACKTEST SUMMARY REPORT {f'(Filter: {signal_type_filter})' if signal_type_filter else ''}")
+    print("=" * 80)
+    header = f"{'SIGNAL TYPE':<22} | {'COUNT':<6} | {'AVG +1H (%)':<12} | {'AVG +4H (%)':<12} | {'AVG +24H (%)':<12}"
+    print(header)
+    print("-" * 80)
+
+    for sig, data in summary.items():
+        cnt = data["count"]
+        avg_1h = (data["sum_1h"] / data["count_1h"]) if data["count_1h"] > 0 else float('nan')
+        avg_4h = (data["sum_4h"] / data["count_4h"]) if data["count_4h"] > 0 else float('nan')
+        avg_24h = (data["sum_24h"] / data["count_24h"]) if data["count_24h"] > 0 else float('nan')
+
+        avg_1h_str = f"{avg_1h:+.2f}%" if data["count_1h"] > 0 else "N/A"
+        avg_4h_str = f"{avg_4h:+.2f}%" if data["count_4h"] > 0 else "N/A"
+        avg_24h_str = f"{avg_24h:+.2f}%" if data["count_24h"] > 0 else "N/A"
+
+        print(f"{sig:<22} | {cnt:<6} | {avg_1h_str:<12} | {avg_4h_str:<12} | {avg_24h_str:<12}")
+
+    print("=" * 80)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="HL Funding Signal Engine")
+    parser = argparse.ArgumentParser(description="HL Funding Signal Backtest Engine")
     parser.add_argument("--db", default="hl_funding.db", help="Path to SQLite database")
+    parser.add_argument("--signal-type", default=None, help="Optional signal type filter for backtesting")
     args = parser.parse_args()
 
     db_path = args.db
@@ -126,6 +234,9 @@ def main():
         print("\nSummary Count:")
         for sig, count in counts.items():
             print(f"  - {sig}: {count}")
+
+        # Run evaluation pass with optional filter cleanly without re-running detect_signals
+        evaluate_outcomes(db_path, signal_type_filter=args.signal_type)
 
 
 if __name__ == "__main__":
