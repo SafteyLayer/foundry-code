@@ -17,6 +17,7 @@ OPTIONS = {
     "2": ("Crypto pipeline (once)", ["run_pipeline.py", "--once"]),
     "3": ("Crypto pipeline (continuous)", ["run_pipeline.py"]),
     "4": ("Local repository security scan", ["repo_auditor.py", "--path", "."]),
+    "5": ("Governed security and audit demo", ["main.py", "--demo"]),
 }
 
 
@@ -27,7 +28,7 @@ def choose_option() -> str:
         display_command = " ".join([sys.executable, *command])
         print(f"  {key}. {label}  ({display_command})")
     print(
-        f"\nChoose 1–4 within {SELECTION_TIMEOUT_SECONDS} seconds "
+        f"\nChoose 1–5 within {SELECTION_TIMEOUT_SECONDS} seconds "
         "or Dolphin AI will start automatically: ",
         end="",
         flush=True,
@@ -46,7 +47,7 @@ def choose_option() -> str:
 
     selection = sys.stdin.readline().strip()
     if selection not in OPTIONS:
-        print(f"Invalid selection: {selection!r}. Choose a number from 1 to 4.")
+        print(f"Invalid selection: {selection!r}. Choose a number from 1 to 5.")
         return ""
 
     return selection

@@ -2,6 +2,8 @@
 
 A zero-cost, capability-governed Python AI coding and telemetry workstation. Dolphin AI pairs free-tier LLM routing (`gemini-3.5-flash-lite` + OpenRouter `:free` fallbacks) with deterministic **Foundry-Guard** runtime containment, AST/invariant contract verification (`/spec`), per-tool security passports (`policies.json`), and a tamper-evident SHA-256 execution ledger (`audit_ledger.jsonl`).
 
+> **Product roles:** Dolphin AI is a developer-facing, sandboxed CLI coding and quant workbench. Foundry-Guard is the separate drop-in B2B runtime broker and MCP proxy for production agents.
+
 ## Core Architecture & Security Guarantees
 
 - **Zero-Cost Inference & Context Management:** Hard-locked to free-tier models with real-time token/cost accounting and deterministic sliding-window pruning (`/context`, 6 turns / 6,000 tokens).

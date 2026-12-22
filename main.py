@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 from contextlib import closing
 from datetime import datetime, timezone
@@ -95,6 +96,38 @@ POLICY_BLOCK_RE = re.compile(
     r"BLOCKED_(?:NETWORK_EGRESS|FILE_WRITE):|BLOCKED_BY_POLICY:", re.I
 )
 POLICIES_FILENAME = "policies.json"
+DEFAULT_TOOL_POLICIES: dict[str, dict[str, Any]] = {
+    "default": {
+        "domains": [],
+        "write_paths": [],
+        "allow_subprocess": False,
+    },
+    "hl_funding.py": {
+        "domains": ["api.hyperliquid.xyz"],
+        "write_paths": ["hl_funding.db", "hl_funding.db-*"],
+        "allow_subprocess": False,
+    },
+    "signal_watch.py": {
+        "domains": [],
+        "write_paths": ["hl_funding.db", "hl_funding.db-*"],
+        "allow_subprocess": False,
+    },
+    "backtest_signals.py": {
+        "domains": [],
+        "write_paths": ["hl_funding.db", "hl_funding.db-*"],
+        "allow_subprocess": False,
+    },
+    "run_pipeline.py": {
+        "domains": ["api.hyperliquid.xyz"],
+        "write_paths": ["hl_funding.db", "hl_funding.db-*"],
+        "allow_subprocess": True,
+    },
+    "repo_auditor.py": {
+        "domains": ["github.com", "githubusercontent.com"],
+        "write_paths": ["*.json", "*.md"],
+        "allow_subprocess": False,
+    },
+}
 POLICY_PROFILE_ENV = "FOUNDRY_GUARD_POLICY_PROFILE"
 POLICY_WRITE_PATHS_ENV = "FOUNDRY_GUARD_WRITE_PATHS"
 POLICY_SUBPROCESS_ENV = "FOUNDRY_GUARD_ALLOW_SUBPROCESS"
@@ -1001,6 +1034,39 @@ def _load_tool_policies() -> dict[str, dict[str, Any]]:
                 raise AssistantError(f"Policy filename `{name}` is not normalized.")
         policies[name] = _validate_policy_rule(name, rule)
     return policies
+
+
+def _ensure_default_tool_policies() -> None:
+    """Create and validate the least-privilege starter without replacing files."""
+    path = Path(WORKSPACE_DIR) / POLICIES_FILENAME
+    try:
+        if path.is_symlink():
+            raise AssistantError(
+                "policies.json must be a regular workspace file, not a symbolic link."
+            )
+        if path.exists():
+            if not path.is_file():
+                raise AssistantError(
+                    "policies.json must be a regular workspace file."
+                )
+            _load_tool_policies()
+            return
+
+        # Exclusive creation makes startup safe when multiple processes race.
+        with path.open("x", encoding="utf-8") as destination:
+            json.dump(DEFAULT_TOOL_POLICIES, destination, indent=2)
+            destination.write("\n")
+    except FileExistsError:
+        # Another process won the race. Never replace its file; validate it.
+        _load_tool_policies()
+        return
+    except AssistantError:
+        raise
+    except OSError as error:
+        raise AssistantError(
+            f"Could not create policies.json: {error}"
+        ) from None
+    _load_tool_policies()
 
 
 def _selected_tool_policy(
@@ -2365,7 +2431,142 @@ def _handle_generated_code(
             return
 
 
-def main() -> int:
+def _show_help() -> None:
+    CONSOLE.print(
+        "[bold cyan]Core Coding[/bold cyan]\n"
+        "[cyan]/code <prompt>[/cyan] forces code generation; normal requests "
+        "use automatic code-mode detection · "
+        "[cyan]/plan <goal>[/cyan] builds a bounded 2–4 step plan, validates it, "
+        "then asks before running · "
+        "[cyan]/load <filename>[/cyan] loads a workspace Python file as the "
+        "working script and context for the next code request · "
+        "[cyan]/diff [filename][/cyan] compares workspace_script.py with the "
+        "loaded snapshot or a workspace file · "
+        "[cyan]/save <filename>[/cyan] saves workspace_script.py "
+        "(adds .py when missing; backs up and asks before overwrite) · "
+        "[cyan]/undo [filename][/cyan] restores a .bak backup "
+        "(defaults to the latest saved or loaded target) · "
+        "[cyan]/spec <rule>[/cyan] adds a session rule "
+        "(contains:, not_contains:, def:, or plain text) · "
+        "[cyan]/spec clear[/cyan] clears rules · "
+        "[cyan]/specs[/cyan] lists active rules\n\n"
+        "[bold cyan]Governance & Security[/bold cyan]\n"
+        "[cyan]/tool <filename.py> [args...][/cyan] runs a workspace Python "
+        "file through Foundry-Guard with isolated secrets · "
+        "[cyan]/policy[/cyan] or [cyan]/policy list[/cyan] lists tool "
+        "passports · [cyan]/policy show <filename.py>[/cyan] shows the "
+        "matching passport or fallback · [cyan]/policy init[/cyan] creates "
+        "a deny-by-default policies.json without overwriting · "
+        "Policy rules use domains, optional write_paths, and allow_subprocess; "
+        "empty lists deny, while omitted write_paths allows normal workspace "
+        "writes · [cyan]/audit[/cyan] verifies the full audit chain and shows "
+        "up to 10 recent records\n\n"
+        "[bold cyan]Data & Session[/bold cyan]\n"
+        "[cyan]/db [file.db] tables[/cyan] lists workspace SQLite tables, "
+        "columns, and row counts · "
+        "[cyan]/db [file.db] <SELECT|WITH query>[/cyan] runs a read-only "
+        "query (25 rows by default) · "
+        "[cyan]/model[/cyan] shows the current model · "
+        "[cyan]/model provider:model-id[/cyan] selects a model · "
+        "[cyan]/context[/cyan] shows retained history and limits · "
+        "[cyan]/clear[/cyan] clears conversation context · "
+        "[cyan]/help[/cyan] shows this guide · "
+        "[cyan]/exit[/cyan] or [cyan]/quit[/cyan] exits\n\n"
+        "Free models: gemini:gemini-3.5-flash-lite, "
+        "openrouter:qwen/qwen-2.5-coder-32b-instruct:free, "
+        "openrouter:meta-llama/llama-3.3-70b-instruct:free.\n"
+        "Foundry-Guard permits domains named in the code prompt plus "
+        "api.hyperliquid.xyz and api.coingecko.com. Add baseline domains "
+        f"with {BASELINE_DOMAINS_ENV} (comma-separated). These are "
+        "Python-level checks, not an OS sandbox.\n"
+        "Code requests are saved to workspace_script.py. Review code before "
+        "choosing Run."
+    )
+
+
+def run_governed_demo() -> int:
+    """Run the local security auditor through the governed tool execution path."""
+    auditor = Path(WORKSPACE_DIR) / "repo_auditor.py"
+    receipt = _script_sha256(auditor)
+    try:
+        _ensure_default_tool_policies()
+        initial = verify_audit_ledger()
+        if not initial["valid"]:
+            raise AssistantError(
+                f"Audit ledger is invalid at line {initial['line']}: "
+                f"{initial['error']}."
+            )
+        _handle_tool_command("repo_auditor.py --path .")
+        verification = verify_audit_ledger()
+        entries = verification["entries"]
+        new_entry = entries[-1] if len(entries) > len(initial["entries"]) else None
+        completed = bool(
+            verification["valid"]
+            and new_entry
+            and new_entry.get("event") == "tool_execution"
+            and new_entry.get("script") == "repo_auditor.py"
+            and new_entry.get("exit_code") == 0
+            and new_entry.get("script_sha256") == receipt
+        )
+        CONSOLE.print(f"SHA-256 receipt: {receipt or 'unavailable'}")
+        if verification["valid"]:
+            CONSOLE.print(
+                f"[success]Audit chain verified[/success] · "
+                f"{len(entries)} total record(s)"
+            )
+        else:
+            CONSOLE.print(
+                f"[error]Audit chain verification failed at line "
+                f"{verification['line']}: {verification['error']}[/error]"
+            )
+        if completed:
+            CONSOLE.print("[success]Governed demo completed successfully.[/success]")
+            return 0
+        CONSOLE.print(
+            "[error]Governed demo failed: the auditor did not complete "
+            "successfully with a verified receipt.[/error]"
+        )
+        return 1
+    except AssistantError as error:
+        verification = verify_audit_ledger()
+        CONSOLE.print(f"SHA-256 receipt: {receipt or 'unavailable'}")
+        if verification["valid"]:
+            CONSOLE.print(
+                f"[success]Audit chain verified[/success] · "
+                f"{len(verification['entries'])} total record(s)"
+            )
+        else:
+            CONSOLE.print(
+                f"[error]Audit chain verification failed at line "
+                f"{verification['line']}: {verification['error']}[/error]"
+            )
+        CONSOLE.print(
+            f"[error]Governed demo failed: "
+            f"{redact_sensitive_output(str(error))}[/error]"
+        )
+        return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Dolphin AI command-line workbench.")
+    parser.add_argument(
+        "--demo", action="store_true",
+        help="run the governed security and audit demo without an LLM",
+    )
+    arguments = parser.parse_args(argv if argv is not None else [])
+    if arguments.demo:
+        return run_governed_demo()
+
+    try:
+        _ensure_default_tool_policies()
+    except AssistantError as error:
+        CONSOLE.print(Panel(
+            redact_sensitive_output(str(error)),
+            title="Policy configuration error",
+            border_style="error",
+        ))
+        return 2
+
     assistant = CodingAssistant()
     try:
         assistant.ensure_configured()
@@ -2374,16 +2575,12 @@ def main() -> int:
         return 2
 
     CONSOLE.print(Panel(
-        "API-backed Python coding assistant\n"
         f"Active model: [bold]{assistant.provider}:{assistant.model}[/bold]\n"
-        "Free-tier models only; provider quotas and rate limits apply.\n"
-        "Foundry-Guard restricts Python network calls and workspace writes.\n"
-        "Commands: /code <prompt>, /plan <goal>, /load <filename>, "
-        "/save <filename>, "
-        "/diff [filename], /undo [filename], "
-        "/tool <filename.py> [args...], /policy [list|show|init], /audit, "
-        "/spec <rule>, /spec clear, /specs, /model, /context, "
-        "/db [file.db] [tables|SELECT query], /clear, /help, /exit",
+        "Ask naturally, or use /code <prompt> to build a Python script.\n"
+        "Review the diff, then choose Run or Save.\n"
+        "Type /help to see commands and security controls.\n"
+        "Foundry-Guard applies Python-level network and write checks; "
+        "it is not an OS sandbox.",
         title="Dolphin AI",
         border_style="cyan",
     ))
@@ -2511,53 +2708,7 @@ def main() -> int:
                 ))
             continue
         if command == "/help":
-            CONSOLE.print(
-                "Commands: [cyan]/model[/cyan] · "
-                "[cyan]/model provider:model-id[/cyan] · "
-                "[cyan]/code <prompt>[/cyan] forces code generation · "
-                "[cyan]/plan <goal>[/cyan] builds a bounded 2–4 step plan, "
-                "validates it, then asks before running · "
-                "[cyan]/load <filename>[/cyan] loads a workspace Python file as "
-                "the working script and context for the next code request · "
-                "[cyan]/save <filename>[/cyan] copies workspace_script.py into "
-                "the project (adds .py when missing; asks before overwrite) · "
-                "[cyan]/diff [filename][/cyan] compares workspace_script.py with "
-                "the loaded snapshot or a workspace file · "
-                "[cyan]/undo [filename][/cyan] restores a saved .bak backup "
-                "(defaults to the latest saved or loaded target) · "
-                "[cyan]/tool <filename.py> [args...][/cyan] runs a workspace Python "
-                "file through Foundry-Guard with isolated secrets · "
-                "[cyan]/policy[/cyan] or [cyan]/policy list[/cyan] lists tool "
-                "passports · [cyan]/policy show <filename.py>[/cyan] shows the "
-                "matching passport or fallback · [cyan]/policy init[/cyan] "
-                "creates a deny-by-default policies.json without overwriting · "
-                "Policy rules use `domains`, optional `write_paths`, and "
-                "`allow_subprocess`; empty lists deny, while omitted write_paths "
-                "allows normal workspace writes · "
-                "[cyan]/audit[/cyan] verifies the full audit chain and shows up to "
-                "10 recent records · "
-                "[cyan]/spec <rule>[/cyan] adds a session rule "
-                "(contains:, not_contains:, def:, or plain text) · "
-                "[cyan]/spec clear[/cyan] clears rules · "
-                "[cyan]/specs[/cyan] lists active rules · "
-                "[cyan]/context[/cyan] shows retained history and limits · "
-                "[cyan]/db [file.db] tables[/cyan] lists workspace SQLite "
-                "tables, columns, and row counts · "
-                "[cyan]/db [file.db] <SELECT|WITH query>[/cyan] runs a "
-                "read-only query (25 rows by default) · "
-                "[cyan]/clear[/cyan] · [cyan]/exit[/cyan]\n"
-                "Automatic code mode requires a programming keyword and an action "
-                "verb; other questions get conversational answers.\n"
-                "Free models: gemini:gemini-3.5-flash-lite, "
-                "openrouter:qwen/qwen-2.5-coder-32b-instruct:free, "
-                "openrouter:meta-llama/llama-3.3-70b-instruct:free.\n"
-                "Foundry-Guard permits domains named in the code prompt plus "
-                "api.hyperliquid.xyz and api.coingecko.com. Add baseline domains "
-                f"with {BASELINE_DOMAINS_ENV} (comma-separated). These are "
-                "Python-level checks, not an OS sandbox.\n"
-                "Code requests are saved to workspace_script.py. Review code before "
-                "choosing Run."
-            )
+            _show_help()
             continue
         if command.startswith("/"):
             is_code, api_prompt = classify_request(user_text)
@@ -2589,4 +2740,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

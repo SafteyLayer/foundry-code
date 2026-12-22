@@ -2,13 +2,15 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, Mock, patch
 
 import main
+import start
 
 
 class AuditAndToolTests(unittest.TestCase):
@@ -122,6 +124,127 @@ class AuditAndToolTests(unittest.TestCase):
         with self.assertRaisesRegex(main.AssistantError, "already exists"):
             main._handle_policy_command("init")
         self.assertEqual(policies_path.read_bytes(), original)
+
+    def test_startup_bootstraps_least_privilege_passports_without_overwriting(self):
+        policies_path = self.workspace / "policies.json"
+        main._ensure_default_tool_policies()
+        created_bytes = policies_path.read_bytes()
+        self.assertEqual(json.loads(created_bytes), {
+            "default": {
+                "domains": [], "write_paths": [], "allow_subprocess": False,
+            },
+            "hl_funding.py": {
+                "domains": ["api.hyperliquid.xyz"],
+                "write_paths": ["hl_funding.db", "hl_funding.db-*"],
+                "allow_subprocess": False,
+            },
+            "signal_watch.py": {
+                "domains": [],
+                "write_paths": ["hl_funding.db", "hl_funding.db-*"],
+                "allow_subprocess": False,
+            },
+            "backtest_signals.py": {
+                "domains": [],
+                "write_paths": ["hl_funding.db", "hl_funding.db-*"],
+                "allow_subprocess": False,
+            },
+            "run_pipeline.py": {
+                "domains": ["api.hyperliquid.xyz"],
+                "write_paths": ["hl_funding.db", "hl_funding.db-*"],
+                "allow_subprocess": True,
+            },
+            "repo_auditor.py": {
+                "domains": ["github.com", "githubusercontent.com"],
+                "write_paths": ["*.json", "*.md"],
+                "allow_subprocess": False,
+            },
+        })
+        main._ensure_default_tool_policies()
+        self.assertEqual(policies_path.read_bytes(), created_bytes)
+
+        custom_bytes = b'{"default":{"domains":[],"write_paths":[],"allow_subprocess":false}}\n'
+        policies_path.write_bytes(custom_bytes)
+        main._ensure_default_tool_policies()
+        self.assertEqual(policies_path.read_bytes(), custom_bytes)
+
+    def test_startup_rejects_unsafe_existing_policy_file(self):
+        policies_path = self.workspace / "policies.json"
+        policies_path.mkdir()
+        with self.assertRaisesRegex(main.AssistantError, "regular workspace file"):
+            main._ensure_default_tool_policies()
+        policies_path.rmdir()
+        policies_path.write_text(
+            '{"report.py":{"domains":"invalid","allow_subprocess":false}}',
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(main.AssistantError, "domains"):
+            main._ensure_default_tool_policies()
+
+    def test_main_bootstraps_policies_before_configuring_an_llm(self):
+        assistant = Mock()
+        assistant.ensure_configured.side_effect = main.AssistantError(
+            "No provider configured."
+        )
+        with (
+            patch.object(main, "CodingAssistant", return_value=assistant),
+            patch.object(main.CONSOLE, "print"),
+        ):
+            self.assertEqual(main.main(), 2)
+        self.assertEqual(
+            json.loads((self.workspace / "policies.json").read_text()),
+            main.DEFAULT_TOOL_POLICIES,
+        )
+
+    def test_launcher_routes_option_five_to_noninteractive_demo(self):
+        self.assertEqual(start.OPTIONS["5"], (
+            "Governed security and audit demo", ["main.py", "--demo"]
+        ))
+        with (
+            patch.object(start, "choose_option", return_value="5"),
+            patch.object(
+                start.subprocess, "run",
+                return_value=subprocess.CompletedProcess([], 0),
+            ) as run,
+            patch("builtins.print"),
+        ):
+            self.assertEqual(start.main(), 0)
+        self.assertEqual(
+            Path(run.call_args.args[0][-2]).name, "main.py"
+        )
+        self.assertEqual(run.call_args.args[0][-1], "--demo")
+        self.assertEqual(run.call_args.kwargs["cwd"], start.PROJECT_ROOT)
+
+    def test_governed_demo_runs_guarded_tool_and_verifies_ledger(self):
+        shutil.copyfile(
+            Path(main.__file__).with_name("guard_runner.py"),
+            self.workspace / "guard_runner.py",
+        )
+        shutil.copyfile(
+            Path(main.__file__).with_name("repo_auditor.py"),
+            self.workspace / "repo_auditor.py",
+        )
+        output = io.StringIO()
+        console = main.Console(file=output, width=120, color_system=None)
+        with (
+            patch.object(main, "RUNNER_PATH", self.workspace / "guard_runner.py"),
+            patch.object(main, "CONSOLE", console),
+            patch.object(main, "CodingAssistant") as assistant_class,
+        ):
+            self.assertEqual(main.main(["--demo"]), 0)
+        assistant_class.assert_not_called()
+
+        verification = main.verify_audit_ledger()
+        self.assertTrue(verification["valid"])
+        self.assertEqual(len(verification["entries"]), 1)
+        entry = verification["entries"][0]
+        self.assertEqual(entry["event"], "tool_execution")
+        self.assertEqual(entry["script"], "repo_auditor.py")
+        self.assertEqual(entry["policy_profile"], "repo_auditor.py")
+        self.assertEqual(entry["exit_code"], 0)
+        rendered = output.getvalue()
+        self.assertIn("SHA-256 receipt:", rendered)
+        self.assertIn("Audit chain verified", rendered)
+        self.assertIn("Governed demo completed successfully", rendered)
 
     def test_policy_list_show_and_default_fallback_are_readable(self):
         (self.workspace / "policies.json").write_text(
@@ -405,6 +528,14 @@ class AuditAndToolTests(unittest.TestCase):
         self.assertIn("/policy", rendered)
         self.assertIn("/diff [filename]", rendered)
         self.assertIn("/undo [filename]", rendered)
+        self.assertIn("Core Coding", rendered)
+        self.assertIn("Governance & Security", rendered)
+        self.assertIn("Data & Session", rendered)
+        self.assertIn("/clear", rendered)
+        self.assertIn("/model provider:model-id", rendered)
+        self.assertIn("Ask naturally, or use /code <prompt>", rendered)
+        self.assertIn("Review the diff, then choose Run or Save.", rendered)
+        self.assertNotIn("Commands:", rendered)
         self.assertIn("CHAIN VERIFIED", rendered)
 
     def test_audit_displays_only_ten_recent_entries_after_full_verification(self):
