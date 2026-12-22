@@ -7,6 +7,7 @@ except ImportError:
     concurrent_futures_available = False
 
 import json
+import math
 import os
 import re
 import urllib.request
@@ -76,6 +77,19 @@ PATTERNS = [
 
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
+def shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    entropy = 0.0
+    length = len(s)
+    char_counts = {}
+    for char in s:
+        char_counts[char] = char_counts.get(char, 0) + 1
+    for count in char_counts.values():
+        probability = count / length
+        entropy -= probability * math.log2(probability)
+    return entropy
+
 def mask_secret(matched_text: str) -> str:
     if len(matched_text) <= 4:
         return "****"
@@ -84,6 +98,10 @@ def mask_secret(matched_text: str) -> str:
 def scan_content(content: str, source_name: str) -> list:
     findings = []
     lines = content.splitlines()
+    
+    # Regex to capture string literals in quotes
+    string_literal_regex = re.compile(r'["\']([^"\']{20,})["\']')
+    
     for line_idx, line in enumerate(lines, start=1):
         for pattern in PATTERNS:
             for match in pattern["regex"].finditer(line):
@@ -96,7 +114,62 @@ def scan_content(content: str, source_name: str) -> list:
                     "line": line_idx,
                     "match": masked
                 })
+                
+        # High-Entropy Secret Candidate scanning on string literals
+        for match in string_literal_regex.finditer(line):
+            literal_content = match.group(1)
+            
+            # Ignore URLs and file paths
+            if '://' in literal_content or '/' in literal_content or '\\' in literal_content or '.' in literal_content:
+                continue
+                
+            if len(literal_content) >= 20:
+                ent = shannon_entropy(literal_content)
+                if ent >= 4.5:
+                    severity = "MEDIUM" if ent >= 5.0 else "LOW"
+                    masked = mask_secret(literal_content)
+                    findings.append({
+                        "severity": severity,
+                        "issue": "High-Entropy Secret Candidate",
+                        "file": source_name,
+                        "line": line_idx,
+                        "match": masked
+                    })
+                    
     return findings
+
+def export_report(findings: list, summary: dict, output_path: str):
+    ext = os.path.splitext(output_path)[1].lower()
+    if ext == '.json':
+        report_data = {
+            "summary": summary,
+            "findings": findings
+        }
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(report_data, f, indent=2)
+    elif ext == '.md':
+        lines = []
+        lines.append("# Security Audit Report\n")
+        lines.append("## Summary")
+        lines.append(f"- **Total Findings**: {summary.get('total', 0)}")
+        for sev, count in summary.get('severity_counts', {}).items():
+            lines.append(f"- **{sev}**: {count}")
+        lines.append("\n## Findings")
+        lines.append("| Severity | Issue | Location | Match |")
+        lines.append("| :--- | :--- | :--- | :--- |")
+        for f in findings:
+            location = f"{f['file']}:{f['line']}"
+            lines.append(f"| {f['severity']} | {f['issue']} | {location} | `{f['match']}` |")
+        with open(output_path, 'w', encoding='utf-8') as f:
+            f.write("\n".join(lines))
+    else:
+        # Default fallback to JSON if extension is unrecognized
+        report_data = {
+            "summary": summary,
+            "findings": findings
+        }
+        with open(output_path, 'w', encoding='utf-8') as f:
+            json.dump(report_data, f, indent=2)
 
 def should_ignore_dir(dirname: str) -> bool:
     if dirname in IGNORE_DIRS:
@@ -163,7 +236,6 @@ def audit_github(repo_slug: str) -> list:
             continue
         filepath = item.get("path", "")
         
-        # Check path parts against ignored directories
         path_parts = filepath.split('/')
         ignored = False
         for part in path_parts[:-1]:
@@ -208,6 +280,7 @@ def main():
     parser = argparse.ArgumentParser(description="Zero-dependency Python CLI security auditor.")
     parser.add_argument("--path", default=".", help="Local directory path to scan (default: current directory)")
     parser.add_argument("--repo", help="Public GitHub repository in owner/name format to scan")
+    parser.add_argument("--output", help="Export findings and summary to filepath (.json or .md)")
     
     args = parser.parse_args()
     
@@ -248,6 +321,14 @@ def main():
     summary_str = ", ".join(summary_parts) if summary_parts else "None"
     print(f"Summary total findings: {len(findings)} ({summary_str})")
     print("="*85)
+
+    if args.output:
+        summary_dict = {
+            "total": len(findings),
+            "severity_counts": severity_counts
+        }
+        export_report(findings, summary_dict, args.output)
+        print(f"Report successfully exported to {args.output}")
 
 if __name__ == "__main__":
     main()
