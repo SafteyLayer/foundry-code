@@ -3,6 +3,10 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# Live hash-chained audit state is workspace runtime data, not source.
+/audit_ledger.head
+/audit_ledger.jsonl
+
 # C extensions
 *.so
 
