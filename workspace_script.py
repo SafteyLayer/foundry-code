@@ -100,7 +100,6 @@ def save_alerts(db_path, alerts):
 def main():
     parser = argparse.ArgumentParser(description="HL Funding Signal Engine")
     parser.add_argument("--db", default="hl_funding.db", help="Path to SQLite database")
-    parser.add_argument("--limit", type=int, default=10, help="Limit the number of alerts printed to the terminal")
     args = parser.parse_args()
 
     db_path = args.db
@@ -113,15 +112,9 @@ def main():
         header = f"{'TIMESTAMP (UTC)':<20} | {'COIN':<8} | {'SIGNAL TYPE':<22} | {'ANN FUND':<10} | {'DELTA':<8} | {'MARK PX':<10} | {'OI USD':<12}"
         print(header)
         print("=" * 115)
-        
-        limited_alerts = alerts[:args.limit]
-        for a in limited_alerts:
+        for a in alerts:
             ts, coin, sig, ann_f, delta_f, px, oi = a
             print(f"{ts:<20} | {coin:<8} | {sig:<22} | {ann_f:<10.2f} | {delta_f:<8.2f} | {px:<10.4f} | {oi:<12.2f}")
-        
-        if len(alerts) > args.limit:
-            print(f"... and {len(alerts) - args.limit} more alerts (use --limit N to show more)")
-
         print("=" * 115)
 
         # Summary count by signal type
