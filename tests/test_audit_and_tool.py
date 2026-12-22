@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import main
 
@@ -370,9 +370,10 @@ class AuditAndToolTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"GEMINI_API_KEY": "gemini-test-key"}, clear=True),
             patch.object(main.Prompt, "ask", side_effect=[
-                "/tool sample.py one", "/policy list", "/audit",
+                "/plan build a report", "/tool sample.py one", "/policy list", "/audit",
                 "/diff sample.py", "/undo sample.py", "/help", "/exit"
             ]),
+            patch.object(main, "_handle_plan_command") as handle_plan,
             patch.object(main, "_handle_tool_command") as handle_tool,
             patch.object(main, "_handle_policy_command") as handle_policy,
             patch.object(main, "_handle_diff_command") as handle_diff,
@@ -381,6 +382,9 @@ class AuditAndToolTests(unittest.TestCase):
             patch.object(main.CONSOLE, "print") as console_print,
         ):
             self.assertEqual(main.main(), 0)
+        handle_plan.assert_called_once_with(
+            ANY, "build a report"
+        )
         handle_tool.assert_called_once_with("sample.py one")
         handle_policy.assert_called_once_with("list")
         handle_diff.assert_called_once()
@@ -395,6 +399,8 @@ class AuditAndToolTests(unittest.TestCase):
             for args, _ in console_print.call_args_list
         )
         self.assertIn("/tool <filename.py>", rendered)
+        self.assertIn("/plan <goal>", rendered)
+        self.assertIn("bounded 2–4 step plan", rendered)
         self.assertIn("/audit", rendered)
         self.assertIn("/policy", rendered)
         self.assertIn("/diff [filename]", rendered)

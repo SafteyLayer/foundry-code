@@ -69,6 +69,9 @@ REQUEST_TIMEOUT_SECONDS = 90
 SCRIPT_TIMEOUT_SECONDS = 120
 MAX_TRACEBACK_REPAIRS = 3
 MAX_SPEC_REPAIRS = MAX_TRACEBACK_REPAIRS
+MIN_PLAN_STEPS = 2
+MAX_PLAN_STEPS = 4
+MAX_PLAN_STEP_CHARS = 500
 MAX_CONTEXT_TURNS = 6
 MAX_CONTEXT_TOKENS = 6000
 MAX_HISTORY_CONTENT_CHARS = 1500
@@ -545,6 +548,8 @@ class CodingAssistant:
         self.loaded_script_target: str | None = None
         self.loaded_script_snapshot: str | None = None
         self.previous_working_script_snapshot: str | None = None
+        self.plan_baseline_snapshot: str | None = None
+        self.plan_baseline_target: str | None = None
         self.latest_script_target: str | None = None
         self.current_allowed_domains = configured_allowed_domains("")
 
@@ -1735,6 +1740,9 @@ def _handle_diff_command(assistant: CodingAssistant, filename: str = "") -> None
         except OSError as error:
             raise AssistantError(f"Could not read the comparison target: {error}") from None
         label = os.path.relpath(target, WORKSPACE_DIR)
+    elif assistant.plan_baseline_snapshot is not None:
+        baseline = assistant.plan_baseline_snapshot
+        label = assistant.plan_baseline_target or "pre-plan script"
     elif assistant.loaded_script_snapshot is not None:
         baseline = assistant.loaded_script_snapshot
         label = assistant.loaded_script_target or "loaded script"
@@ -1926,6 +1934,162 @@ def _ensure_spec_compliance(
     return code
 
 
+def _parse_plan_steps(response: str) -> list[str]:
+    """Parse a strict JSON array containing two to four usable steps."""
+    try:
+        decoded = json.loads(response)
+    except json.JSONDecodeError:
+        raise AssistantError(
+            "The model returned an invalid plan. Expected a JSON array of "
+            "2–4 concrete steps."
+        ) from None
+    if (
+        not isinstance(decoded, list)
+        or not MIN_PLAN_STEPS <= len(decoded) <= MAX_PLAN_STEPS
+    ):
+        raise AssistantError(
+            "A plan must contain 2–4 ordered steps. No code was generated."
+        )
+    steps: list[str] = []
+    for item in decoded:
+        if not isinstance(item, str):
+            raise AssistantError(
+                "Every plan step must be a non-empty string. No code was generated."
+            )
+        step = item.strip()
+        if not step or len(step) > MAX_PLAN_STEP_CHARS:
+            raise AssistantError(
+                "Each plan step must contain 1–500 characters. "
+                "No code was generated."
+            )
+        steps.append(step)
+    return steps
+
+
+def _request_plan(assistant: CodingAssistant, goal: str) -> list[str]:
+    request = (
+        "Break this coding goal into a short ordered implementation plan. "
+        "Return only a valid JSON array of 2–4 concrete step strings, with no "
+        "Markdown or explanation. Each step must be actionable and build on "
+        "the previous step.\n\n"
+        f"Goal:\n{goal}"
+    )
+    completion = assistant.respond(request, is_code=False)
+    return _parse_plan_steps(completion.text)
+
+
+def _validate_plan_candidate(
+    assistant: CodingAssistant,
+    code: str,
+    *,
+    final_step: bool,
+) -> str | None:
+    """Audit and validate a plan candidate, allowing at most three repairs."""
+    rules = getattr(assistant, "active_specs", [])
+    if not isinstance(rules, list):
+        rules = []
+    validation_rules = rules if final_step else []
+    attempts = 0
+    while True:
+        digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        _append_audit_entry("code_candidate", SCRIPT_PATH.name, digest)
+        violations = validate_script_specs(code, validation_rules)
+        if not violations:
+            return code
+
+        _append_audit_entry("failed_spec_validation", SCRIPT_PATH.name, digest)
+        CONSOLE.print(Panel(
+            "\n".join(violations),
+            title="PLAN CANDIDATE INVALID",
+            border_style="error",
+        ))
+        if attempts >= MAX_SPEC_REPAIRS:
+            CONSOLE.print(
+                "[warning]Automatic plan validation repair limit reached "
+                f"({MAX_SPEC_REPAIRS} attempts). The plan was not saved.[/warning]"
+            )
+            return None
+        attempts += 1
+        CONSOLE.print(
+            f"Requesting plan repair ({attempts}/{MAX_SPEC_REPAIRS})…"
+        )
+        code = _request_spec_fix(assistant, code, violations)
+
+
+def _read_plan_baseline(assistant: CodingAssistant) -> tuple[str, str]:
+    try:
+        source = SCRIPT_PATH.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        loaded_source = getattr(assistant, "loaded_script_snapshot", None)
+        source = loaded_source if isinstance(loaded_source, str) else ""
+    except UnicodeDecodeError:
+        raise AssistantError(
+            f"{SCRIPT_PATH.name} is not valid UTF-8 text."
+        ) from None
+    except OSError as error:
+        raise AssistantError(
+            f"Could not preserve the pre-plan script: {error}"
+        ) from None
+    target = (
+        assistant.loaded_script_target
+        if isinstance(getattr(assistant, "loaded_script_target", None), str)
+        else SCRIPT_PATH.name
+    )
+    return source, target
+
+
+def _handle_plan_command(assistant: CodingAssistant, goal: str) -> None:
+    goal = goal.strip()
+    if not goal:
+        raise AssistantError("Usage: /plan <goal>")
+
+    baseline, baseline_target = _read_plan_baseline(assistant)
+    steps = _request_plan(assistant, goal)
+    assistant.plan_baseline_snapshot = baseline
+    assistant.plan_baseline_target = baseline_target
+    CONSOLE.print(Panel(
+        "\n".join(f"{index}. {step}" for index, step in enumerate(steps, 1)),
+        title="Accepted plan",
+        border_style="cyan",
+    ))
+
+    current_code = baseline
+    for index, step in enumerate(steps, 1):
+        request = (
+            "Implement this milestone as a complete Python program in exactly "
+            "one ```python code block, with no prose. Preserve existing "
+            "functionality and build only this milestone onto the current "
+            "script. Active /spec rules are mandatory requirements.\n\n"
+            f"Overall goal:\n{goal}\n\n"
+            f"Milestone {index} of {len(steps)}:\n{step}\n\n"
+            f"Current working script:\n```python\n{current_code}```"
+        )
+        completion = assistant.respond(request, is_code=True)
+        candidate = extract_code(completion.text)
+        validated = _validate_plan_candidate(
+            assistant, candidate, final_step=index == len(steps)
+        )
+        if validated is None:
+            return
+        current_code = validated
+        CONSOLE.print(
+            f"[success]Completed plan step {index}/{len(steps)}.[/success]"
+        )
+
+    added, removed = _line_diff_counts(baseline, current_code)
+    CONSOLE.print(
+        f"Plan progress: completed {len(steps)}/{len(steps)} steps · "
+        f"cumulative changes +{added:,} / -{removed:,} lines."
+    )
+    _handle_generated_code(
+        assistant,
+        current_code,
+        prevalidated=True,
+        diff_baseline_override=baseline,
+        diff_target_override=baseline_target,
+    )
+
+
 def _run_guarded_script(
     script_path: Path,
     arguments: list[str],
@@ -2052,8 +2216,17 @@ def _handle_tool_command(arguments: str) -> None:
         ))
 
 
-def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
-    compliant_code = _ensure_spec_compliance(assistant, code)
+def _handle_generated_code(
+    assistant: CodingAssistant,
+    code: str,
+    *,
+    prevalidated: bool = False,
+    diff_baseline_override: str | None = None,
+    diff_target_override: str | None = None,
+) -> None:
+    compliant_code = (
+        code if prevalidated else _ensure_spec_compliance(assistant, code)
+    )
     if compliant_code is None:
         return
     code = compliant_code
@@ -2073,12 +2246,19 @@ def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
         assistant.previous_working_script_snapshot = previous_source
     loaded_target = getattr(assistant, "loaded_script_target", None)
     loaded_snapshot = getattr(assistant, "loaded_script_snapshot", None)
-    diff_baseline = (
-        loaded_snapshot
-        if isinstance(loaded_target, str) and isinstance(loaded_snapshot, str)
-        else None
-    )
-    diff_target = loaded_target if isinstance(loaded_target, str) else SCRIPT_PATH.name
+    if diff_baseline_override is not None:
+        diff_baseline = diff_baseline_override
+        diff_target = diff_target_override or SCRIPT_PATH.name
+    else:
+        diff_baseline = (
+            loaded_snapshot
+            if isinstance(loaded_target, str)
+            and isinstance(loaded_snapshot, str)
+            else None
+        )
+        diff_target = (
+            loaded_target if isinstance(loaded_target, str) else SCRIPT_PATH.name
+        )
     _save_code(code)
     if diff_baseline is not None:
         _show_unified_diff(
@@ -2198,7 +2378,8 @@ def main() -> int:
         f"Active model: [bold]{assistant.provider}:{assistant.model}[/bold]\n"
         "Free-tier models only; provider quotas and rate limits apply.\n"
         "Foundry-Guard restricts Python network calls and workspace writes.\n"
-        "Commands: /code <prompt>, /load <filename>, /save <filename>, "
+        "Commands: /code <prompt>, /plan <goal>, /load <filename>, "
+        "/save <filename>, "
         "/diff [filename], /undo [filename], "
         "/tool <filename.py> [args...], /policy [list|show|init], /audit, "
         "/spec <rule>, /spec clear, /specs, /model, /context, "
@@ -2222,6 +2403,16 @@ def main() -> int:
             return 0
         if command == "/clear":
             assistant.clear_context()
+            continue
+        if command == "/plan":
+            try:
+                _handle_plan_command(assistant, argument)
+            except AssistantError as error:
+                CONSOLE.print(Panel(
+                    redact_sensitive_output(str(error)),
+                    title="Plan failed",
+                    border_style="error",
+                ))
             continue
         if command == "/context":
             assistant.show_context()
@@ -2324,6 +2515,8 @@ def main() -> int:
                 "Commands: [cyan]/model[/cyan] · "
                 "[cyan]/model provider:model-id[/cyan] · "
                 "[cyan]/code <prompt>[/cyan] forces code generation · "
+                "[cyan]/plan <goal>[/cyan] builds a bounded 2–4 step plan, "
+                "validates it, then asks before running · "
                 "[cyan]/load <filename>[/cyan] loads a workspace Python file as "
                 "the working script and context for the next code request · "
                 "[cyan]/save <filename>[/cyan] copies workspace_script.py into "
