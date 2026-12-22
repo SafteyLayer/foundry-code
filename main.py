@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from contextlib import closing
 from datetime import datetime, timezone
+import difflib
 import hashlib
 import json
 import keyword
@@ -541,6 +542,10 @@ class CodingAssistant:
         self.total_output_tokens = 0
         self._last_request_is_code = False
         self.loaded_script_context: tuple[str, str] | None = None
+        self.loaded_script_target: str | None = None
+        self.loaded_script_snapshot: str | None = None
+        self.previous_working_script_snapshot: str | None = None
+        self.latest_script_target: str | None = None
         self.current_allowed_domains = configured_allowed_domains("")
 
     @staticmethod
@@ -1287,6 +1292,67 @@ def _save_code(code: str) -> None:
         raise AssistantError(f"Could not save {SCRIPT_PATH.name}: {error}") from None
 
 
+def _line_diff_counts(before: str, after: str) -> tuple[int, int]:
+    matcher = difflib.SequenceMatcher(
+        a=before.splitlines(), b=after.splitlines(), autojunk=False
+    )
+    added = removed = 0
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag in {"replace", "delete"}:
+            removed += i2 - i1
+        if tag in {"replace", "insert"}:
+            added += j2 - j1
+    return added, removed
+
+
+def _render_unified_diff(
+    before: str, after: str, from_name: str, to_name: str
+) -> tuple[str, int, int]:
+    """Build a unified diff and line counts for two Python text snapshots."""
+    added, removed = _line_diff_counts(before, after)
+    lines = difflib.unified_diff(
+        before.splitlines(keepends=True),
+        after.splitlines(keepends=True),
+        fromfile=from_name,
+        tofile=to_name,
+    )
+    return "".join(lines), added, removed
+
+
+def _show_unified_diff(
+    before: str, after: str, from_name: str, to_name: str,
+    *, compact: bool = False,
+) -> None:
+    diff, added, removed = _render_unified_diff(
+        before, after, from_name, to_name
+    )
+    summary = f"+{added:,} lines · −{removed:,} lines"
+    if compact:
+        CONSOLE.print(f"Changes: {summary}")
+        return
+    if not diff:
+        CONSOLE.print(f"No changes · {summary}")
+        return
+
+    if CONSOLE.is_terminal and CONSOLE.color_system:
+        rendered = Text()
+        for line in diff.splitlines():
+            if line.startswith("+++") or line.startswith("---"):
+                rendered.append(line + "\n")
+            elif line.startswith("+"):
+                rendered.append(line + "\n", style="green")
+            elif line.startswith("-"):
+                rendered.append(line + "\n", style="red")
+            elif line.startswith("@@"):
+                rendered.append(line + "\n", style="cyan")
+            else:
+                rendered.append(line + "\n")
+        CONSOLE.print(rendered)
+    else:
+        CONSOLE.print(diff, end="" if diff.endswith("\n") else "\n")
+    CONSOLE.print(f"Added {added:,} lines · removed {removed:,} lines")
+
+
 def _resolve_save_target(filename: str) -> Path:
     filename = filename.strip()
     if not filename:
@@ -1472,6 +1538,9 @@ def _load_script(assistant: CodingAssistant, filename: str) -> None:
 
     relative_name = os.path.relpath(target, WORKSPACE_DIR)
     assistant.loaded_script_context = (relative_name, source)
+    assistant.loaded_script_target = relative_name
+    assistant.loaded_script_snapshot = source
+    assistant.latest_script_target = relative_name
     CONSOLE.print(Panel(
         Text(
             f"Loaded {relative_name}\n"
@@ -1482,7 +1551,9 @@ def _load_script(assistant: CodingAssistant, filename: str) -> None:
     ))
 
 
-def _save_working_script(filename: str) -> None:
+def _save_working_script(
+    filename: str, assistant: CodingAssistant | None = None
+) -> None:
     try:
         contents = SCRIPT_PATH.read_bytes()
     except OSError as error:
@@ -1554,6 +1625,9 @@ def _save_working_script(filename: str) -> None:
     except OSError as error:
         raise AssistantError(f"Could not save {relative_name}: {error}") from None
 
+    if assistant is not None:
+        assistant.latest_script_target = relative_name
+
     if confirmed_overwrite:
         _append_audit_entry(
             "confirmed_save_overwrite",
@@ -1574,6 +1648,176 @@ def _save_working_script(filename: str) -> None:
             f"{backup_line}"
         ),
         title="Project file saved",
+        border_style="green",
+    ))
+
+
+PROTECTED_ROLLBACK_TARGETS = {
+    "main.py",
+    "guard_runner.py",
+    "policies.json",
+    "audit_ledger.jsonl",
+    "audit_ledger.head",
+}
+
+
+def _resolve_workspace_file(
+    filename: str, *, add_python_suffix: bool = False
+) -> Path:
+    """Resolve an existing comparison target inside the workspace."""
+    value = filename.strip()
+    if not value or "\0" in value:
+        raise AssistantError("A valid workspace filename is required.")
+    workspace = Path(WORKSPACE_DIR).resolve()
+    requested = Path(value)
+    if ".." in requested.parts:
+        raise AssistantError("Path traversal using `..` is not allowed.")
+    candidate = requested if requested.is_absolute() else workspace / requested
+    try:
+        candidate.absolute().relative_to(workspace)
+    except ValueError:
+        raise AssistantError("Targets must stay inside the workspace.") from None
+
+    def reject_symlink_components(path: Path) -> None:
+        try:
+            relative_parts = path.absolute().relative_to(workspace).parts
+        except ValueError:
+            raise AssistantError("Targets must stay inside the workspace.") from None
+        current = workspace
+        for part in relative_parts:
+            current = current / part
+            if current.is_symlink():
+                raise AssistantError(
+                    "Symbolic links are not allowed for this command."
+                )
+
+    reject_symlink_components(candidate)
+    candidates = [candidate]
+    if (
+        add_python_suffix
+        and not candidate.exists()
+        and candidate.suffix.lower() != ".py"
+    ):
+        candidates.append(Path(f"{candidate}.py"))
+
+    target: Path | None = None
+    for possible in candidates:
+        try:
+            resolved = possible.resolve(strict=True)
+            resolved.relative_to(workspace)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        target = resolved
+        break
+    if target is None:
+        raise AssistantError("The file must exist and resolve inside the workspace.")
+
+    if not target.is_file():
+        raise AssistantError("The workspace target is not a regular file.")
+    return target
+
+
+def _handle_diff_command(assistant: CodingAssistant, filename: str = "") -> None:
+    """Compare the working script to a workspace target or retained snapshot."""
+    try:
+        current = SCRIPT_PATH.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise AssistantError(f"{SCRIPT_PATH.name} is not valid UTF-8 text.") from None
+    except OSError as error:
+        raise AssistantError(f"Could not read {SCRIPT_PATH.name}: {error}") from None
+
+    if filename.strip():
+        target = _resolve_workspace_file(filename)
+        try:
+            baseline = target.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise AssistantError("The comparison target is not valid UTF-8 text.") from None
+        except OSError as error:
+            raise AssistantError(f"Could not read the comparison target: {error}") from None
+        label = os.path.relpath(target, WORKSPACE_DIR)
+    elif assistant.loaded_script_snapshot is not None:
+        baseline = assistant.loaded_script_snapshot
+        label = assistant.loaded_script_target or "loaded script"
+    elif assistant.previous_working_script_snapshot is not None:
+        baseline = assistant.previous_working_script_snapshot
+        label = "previous workspace script"
+    else:
+        raise AssistantError(
+            "No saved comparison snapshot is available. Use /diff <filename>."
+        )
+    _show_unified_diff(baseline, current, label, SCRIPT_PATH.name)
+
+
+def _handle_undo_command(assistant: CodingAssistant, filename: str = "") -> None:
+    """Restore a workspace file from its sibling .bak and audit the restore."""
+    selected = filename.strip() or assistant.latest_script_target
+    if not selected:
+        raise AssistantError("Usage: /undo [filename]; no saved or loaded target is known.")
+    target = _resolve_workspace_file(selected, add_python_suffix=True)
+    relative_name = os.path.relpath(target, WORKSPACE_DIR)
+    protected = relative_name in PROTECTED_ROLLBACK_TARGETS
+    for protected_name in PROTECTED_ROLLBACK_TARGETS:
+        protected_path = Path(WORKSPACE_DIR) / protected_name
+        try:
+            if protected_path.exists() and target.samefile(protected_path):
+                protected = True
+                break
+        except OSError:
+            continue
+    if protected:
+        raise AssistantError(f"Refusing to restore protected file {target.name}.")
+
+    backup_path = Path(f"{target}.bak")
+    try:
+        backup = _resolve_workspace_file(
+            os.path.relpath(backup_path, WORKSPACE_DIR)
+        )
+        contents = backup.read_bytes()
+    except AssistantError:
+        raise AssistantError(
+            f"No safe sibling backup exists for {relative_name}."
+        ) from None
+    except OSError as error:
+        raise AssistantError(f"Could not read the backup for {relative_name}: {error}") from None
+
+    restored_source = contents.decode("utf-8", errors="replace")
+    ledger_state = verify_audit_ledger()
+    if not ledger_state["valid"]:
+        raise AssistantError(
+            f"Cannot restore while the audit ledger is invalid: "
+            f"line {ledger_state['line']} {ledger_state['error']}."
+        )
+
+    try:
+        target.write_bytes(contents)
+    except OSError as error:
+        raise AssistantError(f"Could not restore {relative_name}: {error}") from None
+
+    digest = hashlib.sha256(contents).hexdigest()
+    _append_audit_entry("rollback_restore", relative_name, digest)
+    active_target = assistant.loaded_script_target
+    if active_target == relative_name or (
+        active_target is not None
+        and Path(active_target).name == target.name
+        and Path(active_target).parent == Path(relative_name).parent
+    ):
+        try:
+            SCRIPT_PATH.write_bytes(contents)
+        except OSError as error:
+            raise AssistantError(
+                f"Restored {relative_name}, but could not hydrate "
+                f"{SCRIPT_PATH.name}: {error}"
+            ) from None
+        assistant.loaded_script_snapshot = restored_source
+        assistant.loaded_script_context = (relative_name, restored_source)
+
+    assistant.latest_script_target = relative_name
+    CONSOLE.print(Panel(
+        Text(
+            f"Restored {relative_name} from {os.path.relpath(backup, WORKSPACE_DIR)}\n"
+            f"{len(contents.splitlines()):,} lines · {len(contents):,} bytes"
+        ),
+        title="Workspace file restored",
         border_style="green",
     ))
 
@@ -1813,7 +2057,33 @@ def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
     if compliant_code is None:
         return
     code = compliant_code
+    try:
+        previous_contents = SCRIPT_PATH.read_bytes()
+    except FileNotFoundError:
+        previous_contents = None
+    except OSError as error:
+        raise AssistantError(
+            f"Could not preserve the previous {SCRIPT_PATH.name}: {error}"
+        ) from None
+    previous_source = (
+        previous_contents.decode("utf-8", errors="replace")
+        if previous_contents is not None else None
+    )
+    if previous_source is not None:
+        assistant.previous_working_script_snapshot = previous_source
+    loaded_target = getattr(assistant, "loaded_script_target", None)
+    loaded_snapshot = getattr(assistant, "loaded_script_snapshot", None)
+    diff_baseline = (
+        loaded_snapshot
+        if isinstance(loaded_target, str) and isinstance(loaded_snapshot, str)
+        else None
+    )
+    diff_target = loaded_target if isinstance(loaded_target, str) else SCRIPT_PATH.name
     _save_code(code)
+    if diff_baseline is not None:
+        _show_unified_diff(
+            diff_baseline, code, diff_target, SCRIPT_PATH.name, compact=True
+        )
     _show_code(code)
     traceback_repair_attempts = 0
     while True:
@@ -1839,6 +2109,11 @@ def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
                 code = fixed
                 traceback_repair_attempts = 0
                 _save_code(code)
+                if diff_baseline is not None:
+                    _show_unified_diff(
+                        diff_baseline, code, diff_target,
+                        SCRIPT_PATH.name, compact=True,
+                    )
                 _show_code(code)
             except AssistantError as error:
                 CONSOLE.print(Panel(str(error), title="Fix failed", border_style="error"))
@@ -1881,6 +2156,11 @@ def _handle_generated_code(assistant: CodingAssistant, code: str) -> None:
                 return
             code = repaired
             _save_code(code)
+            if diff_baseline is not None:
+                _show_unified_diff(
+                    diff_baseline, code, diff_target,
+                    SCRIPT_PATH.name, compact=True,
+                )
             _show_code(code)
             # The patched version is shown and saved, but is never rerun without
             # another explicit Run choice from the user.
@@ -1919,6 +2199,7 @@ def main() -> int:
         "Free-tier models only; provider quotas and rate limits apply.\n"
         "Foundry-Guard restricts Python network calls and workspace writes.\n"
         "Commands: /code <prompt>, /load <filename>, /save <filename>, "
+        "/diff [filename], /undo [filename], "
         "/tool <filename.py> [args...], /policy [list|show|init], /audit, "
         "/spec <rule>, /spec clear, /specs, /model, /context, "
         "/db [file.db] [tables|SELECT query], /clear, /help, /exit",
@@ -1967,11 +2248,31 @@ def main() -> int:
             continue
         if command == "/save":
             try:
-                _save_working_script(argument)
+                _save_working_script(argument, assistant)
             except AssistantError as error:
                 CONSOLE.print(Panel(
                     redact_sensitive_output(str(error)),
                     title="Save failed",
+                    border_style="error",
+                ))
+            continue
+        if command == "/diff":
+            try:
+                _handle_diff_command(assistant, argument)
+            except AssistantError as error:
+                CONSOLE.print(Panel(
+                    redact_sensitive_output(str(error)),
+                    title="Diff unavailable",
+                    border_style="error",
+                ))
+            continue
+        if command == "/undo":
+            try:
+                _handle_undo_command(assistant, argument)
+            except AssistantError as error:
+                CONSOLE.print(Panel(
+                    redact_sensitive_output(str(error)),
+                    title="Restore failed",
                     border_style="error",
                 ))
             continue
@@ -2027,6 +2328,10 @@ def main() -> int:
                 "the working script and context for the next code request · "
                 "[cyan]/save <filename>[/cyan] copies workspace_script.py into "
                 "the project (adds .py when missing; asks before overwrite) · "
+                "[cyan]/diff [filename][/cyan] compares workspace_script.py with "
+                "the loaded snapshot or a workspace file · "
+                "[cyan]/undo [filename][/cyan] restores a saved .bak backup "
+                "(defaults to the latest saved or loaded target) · "
                 "[cyan]/tool <filename.py> [args...][/cyan] runs a workspace Python "
                 "file through Foundry-Guard with isolated secrets · "
                 "[cyan]/policy[/cyan] or [cyan]/policy list[/cyan] lists tool "

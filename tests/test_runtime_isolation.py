@@ -12,6 +12,165 @@ import main
 
 
 class RuntimeIsolationTests(unittest.TestCase):
+    def test_diff_renders_unified_changes_and_line_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "workspace_script.py"
+            script.write_text("first\nchanged\n", encoding="utf-8")
+            assistant = main.CodingAssistant()
+            assistant.loaded_script_target = "loaded.py"
+            assistant.loaded_script_snapshot = "first\nremoved\n"
+            output = io.StringIO()
+            console = main.Console(file=output, width=100, color_system=None)
+            with (
+                patch.object(main, "WORKSPACE_DIR", directory),
+                patch.object(main, "SCRIPT_PATH", script),
+                patch.object(main, "CONSOLE", console),
+            ):
+                main._handle_diff_command(assistant)
+                (root / "other.py").write_text("extra\n", encoding="utf-8")
+                main._handle_diff_command(assistant, "other.py")
+
+            rendered = output.getvalue()
+            self.assertIn("--- loaded.py", rendered)
+            self.assertIn("+++ workspace_script.py", rendered)
+            self.assertIn("@@", rendered)
+            self.assertIn("-removed", rendered)
+            self.assertIn("+changed", rendered)
+            self.assertIn("Added 1 lines · removed 1 lines", rendered)
+            self.assertIn("--- other.py", rendered)
+
+    def test_code_edit_shows_compact_diff_for_loaded_script(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "workspace_script.py"
+            script.write_text("old\n", encoding="utf-8")
+            assistant = main.CodingAssistant()
+            assistant.loaded_script_target = "project.py"
+            assistant.loaded_script_snapshot = "old\n"
+            output = io.StringIO()
+            console = main.Console(file=output, width=100, color_system=None)
+            with (
+                patch.object(main, "SCRIPT_PATH", script),
+                patch.object(main, "CONSOLE", console),
+                patch.object(main, "_ensure_spec_compliance", return_value="new\n"),
+                patch.object(main, "_show_code"),
+                patch.object(main.Prompt, "ask", return_value="c"),
+            ):
+                main._handle_generated_code(assistant, "new\n")
+
+            self.assertEqual(script.read_text(encoding="utf-8"), "new\n")
+            self.assertEqual(assistant.previous_working_script_snapshot, "old\n")
+            self.assertIn("Changes: +1 lines · −1 lines", output.getvalue())
+
+    def test_undo_restores_backup_hydrates_active_script_and_audits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "project.py"
+            backup = Path(f"{target}.bak")
+            backup.write_bytes(b"restored\n")
+            target.write_bytes(b"current\n")
+            explicit_target = root / "another.py"
+            explicit_target.write_bytes(b"current explicit\n")
+            Path(f"{explicit_target}.bak").write_bytes(b"restored explicit\n")
+            script = root / "workspace_script.py"
+            script.write_bytes(b"working\n")
+            output = io.StringIO()
+            console = main.Console(file=output, width=100, color_system=None)
+            with (
+                patch.object(main, "WORKSPACE_DIR", directory),
+                patch.object(main, "SCRIPT_PATH", script),
+                patch.object(main, "AUDIT_LEDGER_PATH", root / "audit_ledger.jsonl"),
+                patch.object(main, "AUDIT_HEAD_PATH", root / "audit_ledger.head"),
+                patch.object(main, "CONSOLE", console),
+            ):
+                assistant = main.CodingAssistant()
+                assistant.latest_script_target = "project.py"
+                assistant.loaded_script_target = "project.py"
+                assistant.loaded_script_snapshot = "current\n"
+                main._handle_undo_command(assistant)
+                main._handle_undo_command(assistant, "another")
+
+                self.assertEqual(target.read_bytes(), b"restored\n")
+                self.assertEqual(
+                    explicit_target.read_bytes(), b"restored explicit\n"
+                )
+                self.assertEqual(script.read_bytes(), b"restored\n")
+                self.assertEqual(assistant.loaded_script_snapshot, "restored\n")
+                verification = main.verify_audit_ledger()
+
+            self.assertTrue(verification["valid"])
+            self.assertEqual(
+                [entry["event"] for entry in verification["entries"]],
+                ["rollback_restore", "rollback_restore"],
+            )
+            self.assertEqual(verification["entries"][0]["script"], "project.py")
+            self.assertEqual(
+                verification["entries"][0]["script_sha256"],
+                main.hashlib.sha256(b"restored\n").hexdigest(),
+            )
+            self.assertEqual(
+                verification["entries"][1]["script"], "another.py"
+            )
+            self.assertIn("9 bytes", output.getvalue())
+            self.assertIn("18 bytes", output.getvalue())
+
+    def test_undo_rejects_unsafe_protected_and_symlink_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "safe.py"
+            target.write_text("current\n", encoding="utf-8")
+            Path(f"{target}.bak").write_text("old\n", encoding="utf-8")
+            for name in main.PROTECTED_ROLLBACK_TARGETS:
+                protected = root / name
+                protected.write_text("# protected\n", encoding="utf-8")
+                Path(f"{protected}.bak").write_text("# backup\n", encoding="utf-8")
+            outside = root.parent / f"{root.name}-outside.py"
+            outside.write_text("outside\n", encoding="utf-8")
+            (root / "outside.py").symlink_to(outside)
+            backup_link_target = root / "linked.py"
+            backup_link_target.write_text("current\n", encoding="utf-8")
+            Path(f"{backup_link_target}.bak").symlink_to(outside)
+            script = root / "workspace_script.py"
+            with (
+                patch.object(main, "WORKSPACE_DIR", directory),
+                patch.object(main, "SCRIPT_PATH", script),
+                patch.object(main.CONSOLE, "print"),
+            ):
+                assistant = main.CodingAssistant()
+                for name in (
+                    "../safe.py",
+                    "main",
+                    "guard_runner.py",
+                    "policies.json",
+                    "audit_ledger.jsonl",
+                    "outside.py",
+                    "linked.py",
+                ):
+                    with self.subTest(name=name):
+                        with self.assertRaises(main.AssistantError):
+                            main._handle_undo_command(assistant, name)
+            self.assertEqual(target.read_text(encoding="utf-8"), "current\n")
+
+    def test_undo_does_not_restore_when_audit_ledger_is_invalid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "project.py"
+            target.write_text("current\n", encoding="utf-8")
+            Path(f"{target}.bak").write_text("old\n", encoding="utf-8")
+            ledger = root / "audit_ledger.jsonl"
+            ledger.write_text("{invalid}\n", encoding="utf-8")
+            assistant = main.CodingAssistant()
+            with (
+                patch.object(main, "WORKSPACE_DIR", directory),
+                patch.object(main, "AUDIT_LEDGER_PATH", ledger),
+                patch.object(main, "AUDIT_HEAD_PATH", root / "audit_ledger.head"),
+            ):
+                with self.assertRaisesRegex(main.AssistantError, "ledger is invalid"):
+                    main._handle_undo_command(assistant, "project")
+
+            self.assertEqual(target.read_text(encoding="utf-8"), "current\n")
+
     def test_load_rejects_traversal_and_targets_outside_workspace(self):
         with tempfile.TemporaryDirectory() as temporary_root:
             root = Path(temporary_root)
@@ -105,10 +264,12 @@ class RuntimeIsolationTests(unittest.TestCase):
                 patch.object(main.Confirm, "ask", return_value=True),
                 patch.object(main.CONSOLE, "print") as console_print,
             ):
-                main._save_working_script("project")
+                assistant = main.CodingAssistant()
+                main._save_working_script("project", assistant)
 
             self.assertEqual(target.read_bytes(), b"new bytes\n")
             self.assertEqual(Path(f"{target}.bak").read_bytes(), b"\xffold bytes\r\n")
+            self.assertEqual(assistant.latest_script_target, "project.py")
             self.assertIn(
                 "project.py.bak",
                 str(console_print.call_args.args[0].renderable),

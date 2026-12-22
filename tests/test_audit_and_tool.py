@@ -370,16 +370,23 @@ class AuditAndToolTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"GEMINI_API_KEY": "gemini-test-key"}, clear=True),
             patch.object(main.Prompt, "ask", side_effect=[
-                "/tool sample.py one", "/policy list", "/audit", "/help", "/exit"
+                "/tool sample.py one", "/policy list", "/audit",
+                "/diff sample.py", "/undo sample.py", "/help", "/exit"
             ]),
             patch.object(main, "_handle_tool_command") as handle_tool,
             patch.object(main, "_handle_policy_command") as handle_policy,
+            patch.object(main, "_handle_diff_command") as handle_diff,
+            patch.object(main, "_handle_undo_command") as handle_undo,
             patch.object(main.CodingAssistant, "respond") as respond,
             patch.object(main.CONSOLE, "print") as console_print,
         ):
             self.assertEqual(main.main(), 0)
         handle_tool.assert_called_once_with("sample.py one")
         handle_policy.assert_called_once_with("list")
+        handle_diff.assert_called_once()
+        handle_undo.assert_called_once()
+        self.assertEqual(handle_diff.call_args.args[1], "sample.py")
+        self.assertEqual(handle_undo.call_args.args[1], "sample.py")
         respond.assert_not_called()
         rendered = "\n".join(
             str(args[0].renderable)
@@ -390,6 +397,8 @@ class AuditAndToolTests(unittest.TestCase):
         self.assertIn("/tool <filename.py>", rendered)
         self.assertIn("/audit", rendered)
         self.assertIn("/policy", rendered)
+        self.assertIn("/diff [filename]", rendered)
+        self.assertIn("/undo [filename]", rendered)
         self.assertIn("CHAIN VERIFIED", rendered)
 
     def test_audit_displays_only_ten_recent_entries_after_full_verification(self):
