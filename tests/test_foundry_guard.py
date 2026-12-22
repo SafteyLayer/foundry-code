@@ -13,6 +13,86 @@ import main
 
 
 class RuntimeGuardTests(unittest.TestCase):
+    def test_passport_exact_domains_and_empty_domains_block_network(self):
+        exact = guard_runner.RuntimeGuard(
+            {"allowed.example"}, policy_profile="tool.py"
+        )
+        exact._check_network_host("allowed.example")
+        with self.assertRaisesRegex(
+            PermissionError, "BLOCKED_BY_POLICY:.*blocked.example"
+        ):
+            exact._check_network_host("blocked.example")
+
+        empty = guard_runner.RuntimeGuard(set(), policy_profile="offline.py")
+        with self.assertRaisesRegex(
+            PermissionError, "BLOCKED_BY_POLICY:.*local network"
+        ):
+            empty._check_network_host(None)
+        with self.assertRaisesRegex(
+            PermissionError, "BLOCKED_BY_POLICY:"
+        ):
+            empty._check_network_host("203.0.113.10")
+
+    def test_passport_write_globs_empty_and_omitted_rules(self):
+        with tempfile.TemporaryDirectory() as temporary_root:
+            workspace = Path(temporary_root) / "workspace"
+            workspace.mkdir()
+            allowed = guard_runner.RuntimeGuard(
+                set(), workspace, policy_profile="writer.py",
+                allowed_write_paths=["reports/*.txt"],
+            )
+            denied = guard_runner.RuntimeGuard(
+                set(), workspace, policy_profile="empty.py",
+                allowed_write_paths=[],
+            )
+            fallback = guard_runner.RuntimeGuard(
+                set(), workspace, policy_profile="omitted.py"
+            )
+            recursive = guard_runner.RuntimeGuard(
+                set(), workspace, policy_profile="recursive.py",
+                allowed_write_paths=["reports/**/*.txt"],
+            )
+            self.assertEqual(
+                allowed._resolve_write_target("reports/output.txt"),
+                workspace / "reports/output.txt",
+            )
+            with self.assertRaisesRegex(PermissionError, "BLOCKED_BY_POLICY:"):
+                allowed._resolve_write_target("other/output.txt")
+            with self.assertRaisesRegex(PermissionError, "BLOCKED_BY_POLICY:"):
+                allowed._resolve_write_target("reports/nested/output.txt")
+            with self.assertRaisesRegex(PermissionError, "BLOCKED_BY_POLICY:"):
+                denied._resolve_write_target("output.txt")
+            self.assertEqual(
+                fallback._resolve_write_target("output.txt"),
+                workspace / "output.txt",
+            )
+            self.assertEqual(
+                recursive._resolve_write_target("reports/nested/output.txt"),
+                workspace / "reports/nested/output.txt",
+            )
+
+    def test_passport_protects_policy_file_and_blocks_subprocess(self):
+        with tempfile.TemporaryDirectory() as temporary_root:
+            workspace = Path(temporary_root)
+            policy_file = workspace / "policies.json"
+            policy_file.write_text("{}", encoding="utf-8")
+            guard = guard_runner.RuntimeGuard(
+                set(), workspace, policy_profile="tool.py",
+                allow_subprocess=False,
+            )
+            with self.assertRaisesRegex(PermissionError, "BLOCKED_BY_POLICY:"):
+                guard._resolve_write_target(policy_file)
+
+            guard.install()
+            try:
+                with self.assertRaisesRegex(
+                    PermissionError, "BLOCKED_BY_POLICY: subprocess"
+                ):
+                    subprocess.run([sys.executable, "-c", "pass"])
+            finally:
+                guard.restore()
+            self.assertEqual(policy_file.read_text(encoding="utf-8"), "{}")
+
     def test_allowed_domain_connection_passes_and_unapproved_domain_is_blocked(self):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.bind(("127.0.0.1", 0))
@@ -224,6 +304,63 @@ class RuntimeGuardTests(unittest.TestCase):
             self.assertEqual(result.returncode, 77)
             self.assertIn("BLOCKED_FILE_WRITE:", result.stderr)
             self.assertEqual(ledger.read_text(encoding="utf-8"), "keep this record\n")
+
+    def test_runner_reports_passport_violation_as_guarded_execution_failure(self):
+        with tempfile.TemporaryDirectory() as temporary_root:
+            workspace = Path(temporary_root)
+            runner = workspace / "guard_runner.py"
+            script = workspace / "selected.py"
+            shutil.copy2(Path(guard_runner.__file__), runner)
+            script.write_text(
+                "from pathlib import Path\n"
+                "Path('blocked.txt').write_text('no')\n",
+                encoding="utf-8",
+            )
+            environment = {
+                "PATH": os.environ.get("PATH", ""),
+                "FOUNDRY_GUARD_POLICY_PROFILE": "selected.py",
+                "FOUNDRY_GUARD_WRITE_PATHS": "[]",
+                "FOUNDRY_GUARD_ALLOW_SUBPROCESS": "0",
+                "ALLOWED_DOMAINS": "",
+            }
+            result = subprocess.run(
+                [sys.executable, str(runner), str(script)],
+                cwd=workspace,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                env=environment,
+            )
+            self.assertEqual(result.returncode, 77)
+            self.assertIn("BLOCKED_BY_POLICY:", result.stderr)
+            self.assertFalse((workspace / "blocked.txt").exists())
+
+    def test_runner_protects_policy_file_without_a_matching_passport(self):
+        with tempfile.TemporaryDirectory() as temporary_root:
+            workspace = Path(temporary_root)
+            runner = workspace / "guard_runner.py"
+            script = workspace / "selected.py"
+            policies = workspace / "policies.json"
+            policies.write_text('{"default": {}}\n', encoding="utf-8")
+            shutil.copy2(Path(guard_runner.__file__), runner)
+            script.write_text(
+                "from pathlib import Path\n"
+                "Path('policies.json').unlink()\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [sys.executable, str(runner), str(script)],
+                cwd=workspace,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                env={"PATH": os.environ.get("PATH", "")},
+            )
+            self.assertEqual(result.returncode, 77)
+            self.assertIn("BLOCKED_BY_POLICY:", result.stderr)
+            self.assertTrue(policies.exists())
 
 
 class AllowedDomainSelectionTests(unittest.TestCase):

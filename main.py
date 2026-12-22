@@ -88,8 +88,12 @@ DOMAIN_MENTION_RE = re.compile(
     re.I,
 )
 POLICY_BLOCK_RE = re.compile(
-    r"BLOCKED_(?:NETWORK_EGRESS|FILE_WRITE):", re.I
+    r"BLOCKED_(?:NETWORK_EGRESS|FILE_WRITE):|BLOCKED_BY_POLICY:", re.I
 )
+POLICIES_FILENAME = "policies.json"
+POLICY_PROFILE_ENV = "FOUNDRY_GUARD_POLICY_PROFILE"
+POLICY_WRITE_PATHS_ENV = "FOUNDRY_GUARD_WRITE_PATHS"
+POLICY_SUBPROCESS_ENV = "FOUNDRY_GUARD_ALLOW_SUBPROCESS"
 SCRIPT_ENV_ALLOWLIST = {
     "HOME",
     "LANG",
@@ -892,6 +896,203 @@ def _is_policy_block(stderr: str) -> bool:
     return bool(POLICY_BLOCK_RE.search(stderr))
 
 
+def _normalize_policy_filename(filename: str) -> str:
+    """Validate a policies.json script key or a /policy show target."""
+    filename = filename.strip()
+    if (
+        not filename
+        or filename == "default"
+        or Path(filename).name != filename
+        or "/" in filename
+        or "\\" in filename
+        or not filename.lower().endswith(".py")
+        or filename in {".py", "main.py", "guard_runner.py"}
+    ):
+        raise AssistantError(
+            "Policy keys must be workspace Python filenames, such as `report.py`."
+        )
+    return filename
+
+
+def _validate_policy_rule(name: str, rule: Any) -> dict[str, Any]:
+    if not isinstance(rule, dict):
+        raise AssistantError(f"Policy `{name}` must be a JSON object.")
+    unknown = set(rule) - {"domains", "write_paths", "allow_subprocess"}
+    if unknown:
+        raise AssistantError(
+            f"Policy `{name}` has unsupported field(s): "
+            + ", ".join(sorted(str(item) for item in unknown))
+            + "."
+        )
+    domains = rule.get("domains")
+    if not isinstance(domains, list) or any(
+        not isinstance(value, str) or _normalize_domain(value) is None
+        for value in domains
+    ):
+        raise AssistantError(
+            f"Policy `{name}` needs `domains` as a list of valid domain names."
+        )
+    normalized_domains = sorted({
+        _normalize_domain(value) for value in domains
+    })
+
+    write_paths = rule.get("write_paths")
+    if write_paths is not None:
+        if not isinstance(write_paths, list) or any(
+            not isinstance(value, str) or not value.strip()
+            or Path(value).is_absolute()
+            or "\\" in value
+            or any(part == ".." for part in value.split("/"))
+            for value in write_paths
+        ):
+            raise AssistantError(
+                f"Policy `{name}` needs `write_paths` as relative workspace "
+                "paths or glob patterns."
+            )
+        write_paths = [value.strip() for value in write_paths]
+
+    allow_subprocess = rule.get("allow_subprocess")
+    if not isinstance(allow_subprocess, bool):
+        raise AssistantError(
+            f"Policy `{name}` needs `allow_subprocess` as true or false."
+        )
+    normalized = {
+        "domains": normalized_domains,
+        "allow_subprocess": allow_subprocess,
+    }
+    if write_paths is not None:
+        normalized["write_paths"] = write_paths
+    return normalized
+
+
+def _load_tool_policies() -> dict[str, dict[str, Any]]:
+    """Load and validate optional per-tool capability rules."""
+    path = Path(WORKSPACE_DIR) / POLICIES_FILENAME
+    if not path.exists() and not path.is_symlink():
+        return {}
+    if path.is_symlink() or not path.is_file():
+        raise AssistantError("policies.json must be a regular workspace file.")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise AssistantError(f"Could not read policies.json: {error}") from None
+    if not isinstance(raw, dict):
+        raise AssistantError("policies.json must contain a JSON object.")
+    policies: dict[str, dict[str, Any]] = {}
+    for name, rule in raw.items():
+        if not isinstance(name, str):
+            raise AssistantError("Policy names in policies.json must be strings.")
+        if name != "default":
+            try:
+                normalized_name = _normalize_policy_filename(name)
+            except AssistantError as error:
+                raise AssistantError(f"Invalid policy key `{name}`: {error}") from None
+            if normalized_name != name:
+                raise AssistantError(f"Policy filename `{name}` is not normalized.")
+        policies[name] = _validate_policy_rule(name, rule)
+    return policies
+
+
+def _selected_tool_policy(
+    filename: str, policies: dict[str, dict[str, Any]]
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Return an exact filename policy, then optional default, if configured."""
+    if filename in policies:
+        return filename, policies[filename]
+    if "default" in policies:
+        return "default", policies["default"]
+    return None, None
+
+
+def _handle_policy_command(arguments: str) -> None:
+    """Display configured tool passports or create a non-destructive starter."""
+    try:
+        parts = shlex.split(arguments)
+    except ValueError as error:
+        raise AssistantError(f"Could not parse /policy arguments: {error}") from None
+    action = parts[0].lower() if parts else "list"
+    if action == "init" and len(parts) == 1:
+        path = Path(WORKSPACE_DIR) / POLICIES_FILENAME
+        starter = {
+            "default": {
+                "domains": [],
+                "write_paths": [],
+                "allow_subprocess": False,
+            }
+        }
+        try:
+            with path.open("x", encoding="utf-8") as destination:
+                json.dump(starter, destination, indent=2)
+                destination.write("\n")
+        except FileExistsError:
+            raise AssistantError(
+                "policies.json already exists; it was left unchanged."
+            ) from None
+        except OSError as error:
+            raise AssistantError(f"Could not create policies.json: {error}") from None
+        CONSOLE.print(
+            "Created policies.json with a deny-by-default `default` passport. "
+            "Map a filename or `default` to `domains`, optional `write_paths`, "
+            "and `allow_subprocess` rules."
+        )
+        return
+    if action not in {"list", "show"}:
+        raise AssistantError(
+            "Usage: /policy [list|show <filename.py>|init]"
+        )
+
+    policies = _load_tool_policies()
+    if action == "show":
+        if len(parts) != 2:
+            raise AssistantError("Usage: /policy show <filename.py>")
+        filename = _normalize_policy_filename(parts[1])
+        profile_name, profile = _selected_tool_policy(filename, policies)
+        if profile is None:
+            CONSOLE.print(
+                f"{filename}: no passport configured; existing /tool defaults apply."
+            )
+            return
+        CONSOLE.print(f"Passport for {filename}: {profile_name}")
+        _display_policy_rule(profile)
+        return
+    if parts and len(parts) != 1:
+        raise AssistantError("Usage: /policy [list|show <filename.py>|init]")
+
+    if not policies:
+        CONSOLE.print(
+            "No passports configured. Existing /tool defaults apply. "
+            "Use /policy init to create a deny-by-default starter."
+        )
+        return
+    table = Table(title="Tool security passports", show_lines=False, expand=True)
+    table.add_column("Tool")
+    table.add_column("Domains")
+    table.add_column("Write paths")
+    table.add_column("Subprocess")
+    for name, profile in sorted(policies.items()):
+        table.add_row(
+            name,
+            ", ".join(profile["domains"]) or "none",
+            ", ".join(profile.get("write_paths", ["workspace writes"])) or "none",
+            "allowed" if profile["allow_subprocess"] else "blocked",
+        )
+    CONSOLE.print(table)
+
+
+def _display_policy_rule(profile: dict[str, Any]) -> None:
+    CONSOLE.print(f"Domains: {', '.join(profile['domains']) or 'none'}")
+    if "write_paths" in profile:
+        CONSOLE.print(
+            "Write paths: " + (", ".join(profile["write_paths"]) or "none")
+        )
+    else:
+        CONSOLE.print("Write paths: normal workspace writes")
+    CONSOLE.print(
+        "Subprocesses: "
+        + ("allowed" if profile["allow_subprocess"] else "blocked")
+    )
+
+
 def _canonical_audit_json(entry: dict[str, Any]) -> str:
     """Serialize an audit record deterministically for hashing and storage."""
     return json.dumps(
@@ -904,6 +1105,7 @@ def _append_audit_entry(
     script: str,
     script_sha256: str | None,
     exit_code: int | None = None,
+    policy_profile: str | None = None,
 ) -> dict[str, Any]:
     """Append one canonical, hash-chained event to the workspace ledger."""
     ledger = AUDIT_LEDGER_PATH
@@ -927,6 +1129,8 @@ def _append_audit_entry(
         "exit_code": exit_code,
         "prev_hash": previous_hash,
     }
+    if event == "tool_execution":
+        entry["policy_profile"] = policy_profile or "none"
     entry["entry_hash"] = hashlib.sha256(
         _canonical_audit_json(entry).encode("utf-8")
     ).hexdigest()
@@ -1483,6 +1687,8 @@ def _run_guarded_script(
     arguments: list[str],
     allowed_domains: tuple[str, ...],
     event: str,
+    policy_profile: str | None = None,
+    policy: dict[str, Any] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     script_path = script_path.resolve()
     script_name = _audit_display_name(script_path)
@@ -1496,6 +1702,22 @@ def _run_guarded_script(
         "or repair.[/warning]"
     )
     try:
+        child_environment = {
+            key: value
+            for key, value in os.environ.items()
+            if key in SCRIPT_ENV_ALLOWLIST
+        } | {ALLOWED_DOMAINS_ENV: ",".join(allowed_domains)}
+        if policy_profile is not None and policy is not None:
+            child_environment.update({
+                POLICY_PROFILE_ENV: policy_profile,
+                POLICY_SUBPROCESS_ENV: (
+                    "1" if policy["allow_subprocess"] else "0"
+                ),
+            })
+            if "write_paths" in policy:
+                child_environment[POLICY_WRITE_PATHS_ENV] = json.dumps(
+                    policy["write_paths"]
+                )
         result = subprocess.run(
             [
                 sys.executable, str(RUNNER_PATH), str(script_path), *arguments,
@@ -1505,13 +1727,11 @@ def _run_guarded_script(
             capture_output=True,
             timeout=SCRIPT_TIMEOUT_SECONDS,
             check=False,
-            env={
-                key: value
-                for key, value in os.environ.items()
-                if key in SCRIPT_ENV_ALLOWLIST
-            } | {ALLOWED_DOMAINS_ENV: ",".join(allowed_domains)},
+            env=child_environment,
         )
-        _append_audit_entry(event, script_name, script_hash, result.returncode)
+        _append_audit_entry(
+            event, script_name, script_hash, result.returncode, policy_profile
+        )
         result.stdout = redact_sensitive_output(result.stdout or "")
         result.stderr = redact_sensitive_output(result.stderr or "")
         return result
@@ -1522,7 +1742,9 @@ def _run_guarded_script(
             stdout = stdout.decode("utf-8", errors="replace")
         if isinstance(stderr, bytes):
             stderr = stderr.decode("utf-8", errors="replace")
-        _append_audit_entry(event, script_name, script_hash, 124)
+        _append_audit_entry(
+            event, script_name, script_hash, 124, policy_profile
+        )
         captured = redact_sensitive_output(
             "\n".join(part for part in (stdout, stderr) if part)
         )
@@ -1530,7 +1752,9 @@ def _run_guarded_script(
             f"Script exceeded the {SCRIPT_TIMEOUT_SECONDS}-second timeout.\n{captured}"
         ) from None
     except OSError as error:
-        _append_audit_entry(event, script_name, script_hash, 127)
+        _append_audit_entry(
+            event, script_name, script_hash, 127, policy_profile
+        )
         raise AssistantError(
             f"Could not run script: {redact_sensitive_output(str(error))}"
         ) from None
@@ -1556,9 +1780,16 @@ def _handle_tool_command(arguments: str) -> None:
 
     target = _resolve_tool_target(parsed[0])
     script_arguments = parsed[1:]
-    allowed_domains = configured_allowed_domains(" ".join(script_arguments))
+    policies = _load_tool_policies()
+    policy_profile, policy = _selected_tool_policy(target.name, policies)
+    allowed_domains = (
+        tuple(policy["domains"])
+        if policy is not None
+        else configured_allowed_domains(" ".join(script_arguments))
+    )
     result = _run_guarded_script(
-        target, script_arguments, allowed_domains, "tool_execution"
+        target, script_arguments, allowed_domains, "tool_execution",
+        policy_profile, policy,
     )
     stdout = redact_sensitive_output(result.stdout or "")
     stderr = redact_sensitive_output(result.stderr or "")
@@ -1688,7 +1919,7 @@ def main() -> int:
         "Free-tier models only; provider quotas and rate limits apply.\n"
         "Foundry-Guard restricts Python network calls and workspace writes.\n"
         "Commands: /code <prompt>, /load <filename>, /save <filename>, "
-        "/tool <filename.py> [args...], /audit, "
+        "/tool <filename.py> [args...], /policy [list|show|init], /audit, "
         "/spec <rule>, /spec clear, /specs, /model, /context, "
         "/db [file.db] [tables|SELECT query], /clear, /help, /exit",
         title="Dolphin AI",
@@ -1764,6 +1995,16 @@ def main() -> int:
                     border_style="error",
                 ))
             continue
+        if command == "/policy":
+            try:
+                _handle_policy_command(argument)
+            except AssistantError as error:
+                CONSOLE.print(Panel(
+                    redact_sensitive_output(str(error)),
+                    title="Policy command",
+                    border_style="error",
+                ))
+            continue
         if command == "/audit":
             _handle_audit_command()
             continue
@@ -1788,6 +2029,13 @@ def main() -> int:
                 "the project (adds .py when missing; asks before overwrite) · "
                 "[cyan]/tool <filename.py> [args...][/cyan] runs a workspace Python "
                 "file through Foundry-Guard with isolated secrets · "
+                "[cyan]/policy[/cyan] or [cyan]/policy list[/cyan] lists tool "
+                "passports · [cyan]/policy show <filename.py>[/cyan] shows the "
+                "matching passport or fallback · [cyan]/policy init[/cyan] "
+                "creates a deny-by-default policies.json without overwriting · "
+                "Policy rules use `domains`, optional `write_paths`, and "
+                "`allow_subprocess`; empty lists deny, while omitted write_paths "
+                "allows normal workspace writes · "
                 "[cyan]/audit[/cyan] verifies the full audit chain and shows up to "
                 "10 recent records · "
                 "[cyan]/spec <rule>[/cyan] adds a session rule "

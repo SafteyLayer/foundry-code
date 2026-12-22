@@ -104,6 +104,173 @@ class AuditAndToolTests(unittest.TestCase):
         self.assertEqual(main.verify_audit_ledger()["entries"][0]["event"],
                          "tool_execution")
 
+    def test_policy_init_is_deny_by_default_and_never_overwrites(self):
+        policies_path = self.workspace / "policies.json"
+        with patch.object(main.CONSOLE, "print"):
+            main._handle_policy_command("init")
+        original = policies_path.read_bytes()
+        self.assertEqual(
+            json.loads(original),
+            {
+                "default": {
+                    "domains": [],
+                    "write_paths": [],
+                    "allow_subprocess": False,
+                }
+            },
+        )
+        with self.assertRaisesRegex(main.AssistantError, "already exists"):
+            main._handle_policy_command("init")
+        self.assertEqual(policies_path.read_bytes(), original)
+
+    def test_policy_list_show_and_default_fallback_are_readable(self):
+        (self.workspace / "policies.json").write_text(
+            json.dumps({
+                "default": {
+                    "domains": [],
+                    "write_paths": [],
+                    "allow_subprocess": False,
+                },
+                "report.py": {
+                    "domains": ["api.example"],
+                    "allow_subprocess": True,
+                },
+            }),
+            encoding="utf-8",
+        )
+        output = io.StringIO()
+        console = main.Console(file=output, width=120, color_system=None)
+        with patch.object(main, "CONSOLE", console):
+            main._handle_policy_command("")
+            main._handle_policy_command("show report.py")
+            main._handle_policy_command("show other.py")
+        rendered = output.getvalue()
+        self.assertIn("report.py", rendered)
+        self.assertIn("api.example", rendered)
+        self.assertIn("workspace writes", rendered)
+        self.assertIn("Subprocesses: allowed", rendered)
+        self.assertIn("default", rendered)
+        self.assertIn("Passport for other.py: default", rendered)
+        (self.workspace / "policies.json").unlink()
+        with patch.object(main.CONSOLE, "print") as print_output:
+            main._handle_policy_command("show other.py")
+        self.assertIn(
+            "existing /tool defaults apply",
+            str(print_output.call_args.args[0]),
+        )
+
+    def test_malformed_policy_configuration_fails_explicitly(self):
+        (self.workspace / "policies.json").write_text(
+            '{"tool.py":{"domains":"not-a-list","allow_subprocess":false}}',
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(main.AssistantError, "domains"):
+            main._load_tool_policies()
+
+    def test_matching_passport_overrides_domains_and_is_audited(self):
+        (self.workspace / "report.py").write_text("pass\n", encoding="utf-8")
+        (self.workspace / "policies.json").write_text(
+            json.dumps({
+                "report.py": {
+                    "domains": ["approved.example"],
+                    "write_paths": ["reports/*.csv"],
+                    "allow_subprocess": False,
+                }
+            }),
+            encoding="utf-8",
+        )
+        completed = subprocess.CompletedProcess(
+            args=["python"], returncode=0, stdout="", stderr=""
+        )
+        with (
+            patch.dict(os.environ, {
+                main.BASELINE_DOMAINS_ENV: "baseline.example",
+            }, clear=True),
+            patch.object(main.subprocess, "run", return_value=completed) as run,
+            patch.object(main.CONSOLE, "print"),
+        ):
+            main._handle_tool_command(
+                "report.py https://argument.example/data"
+            )
+        environment = run.call_args.kwargs["env"]
+        self.assertEqual(
+            environment[main.ALLOWED_DOMAINS_ENV], "approved.example"
+        )
+        self.assertEqual(environment[main.POLICY_PROFILE_ENV], "report.py")
+        self.assertEqual(
+            json.loads(environment[main.POLICY_WRITE_PATHS_ENV]),
+            ["reports/*.csv"],
+        )
+        self.assertEqual(environment[main.POLICY_SUBPROCESS_ENV], "0")
+        entries = main.verify_audit_ledger()["entries"]
+        self.assertEqual(entries[0]["policy_profile"], "report.py")
+        self.assertTrue(main.verify_audit_ledger()["valid"])
+
+    def test_default_and_no_profile_are_audited_without_changing_fallback_domains(self):
+        (self.workspace / "report.py").write_text("pass\n", encoding="utf-8")
+        completed = subprocess.CompletedProcess(
+            args=["python"], returncode=0, stdout="", stderr=""
+        )
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(main.subprocess, "run", return_value=completed) as run,
+            patch.object(main.CONSOLE, "print"),
+        ):
+            main._handle_tool_command("report.py https://argument.example/data")
+        fallback_domains = run.call_args.kwargs["env"][main.ALLOWED_DOMAINS_ENV]
+        self.assertIn("argument.example", fallback_domains)
+        self.assertNotIn(main.POLICY_PROFILE_ENV, run.call_args.kwargs["env"])
+        self.assertEqual(
+            main.verify_audit_ledger()["entries"][0]["policy_profile"], "none"
+        )
+
+        (self.workspace / "policies.json").write_text(
+            json.dumps({
+                "default": {
+                    "domains": [],
+                    "write_paths": [],
+                    "allow_subprocess": False,
+                }
+            }),
+            encoding="utf-8",
+        )
+        with (
+            patch.object(main.subprocess, "run", return_value=completed) as run,
+            patch.object(main.CONSOLE, "print"),
+        ):
+            main._handle_tool_command("report.py")
+        self.assertEqual(
+            run.call_args.kwargs["env"][main.ALLOWED_DOMAINS_ENV], ""
+        )
+        self.assertEqual(
+            main.verify_audit_ledger()["entries"][-1]["policy_profile"], "default"
+        )
+        self.assertTrue(main.verify_audit_ledger()["valid"])
+
+    def test_timeout_audit_keeps_selected_policy_profile(self):
+        (self.workspace / "report.py").write_text("pass\n", encoding="utf-8")
+        (self.workspace / "policies.json").write_text(
+            json.dumps({
+                "report.py": {
+                    "domains": [],
+                    "allow_subprocess": False,
+                }
+            }),
+            encoding="utf-8",
+        )
+        timeout = subprocess.TimeoutExpired(
+            cmd="guard_runner", timeout=main.SCRIPT_TIMEOUT_SECONDS
+        )
+        with (
+            patch.object(main.subprocess, "run", side_effect=timeout),
+            patch.object(main.CONSOLE, "print"),
+        ):
+            with self.assertRaises(main.AssistantError):
+                main._handle_tool_command("report.py")
+        entry = main.verify_audit_ledger()["entries"][0]
+        self.assertEqual(entry["policy_profile"], "report.py")
+        self.assertEqual(entry["exit_code"], 124)
+
     def test_audit_writer_uses_canonical_hashes_and_detects_changes(self):
         first = main._append_audit_entry(
             "code_candidate", "workspace_script.py", "a" * 64
@@ -203,14 +370,16 @@ class AuditAndToolTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"GEMINI_API_KEY": "gemini-test-key"}, clear=True),
             patch.object(main.Prompt, "ask", side_effect=[
-                "/tool sample.py one", "/audit", "/help", "/exit"
+                "/tool sample.py one", "/policy list", "/audit", "/help", "/exit"
             ]),
             patch.object(main, "_handle_tool_command") as handle_tool,
+            patch.object(main, "_handle_policy_command") as handle_policy,
             patch.object(main.CodingAssistant, "respond") as respond,
             patch.object(main.CONSOLE, "print") as console_print,
         ):
             self.assertEqual(main.main(), 0)
         handle_tool.assert_called_once_with("sample.py one")
+        handle_policy.assert_called_once_with("list")
         respond.assert_not_called()
         rendered = "\n".join(
             str(args[0].renderable)
@@ -220,6 +389,7 @@ class AuditAndToolTests(unittest.TestCase):
         )
         self.assertIn("/tool <filename.py>", rendered)
         self.assertIn("/audit", rendered)
+        self.assertIn("/policy", rendered)
         self.assertIn("CHAIN VERIFIED", rendered)
 
     def test_audit_displays_only_ten_recent_entries_after_full_verification(self):

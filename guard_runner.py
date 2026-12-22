@@ -8,11 +8,14 @@ script runs.
 from __future__ import annotations
 
 import builtins
+import fnmatch
 import io
 import ipaddress
+import json
 import os
 import runpy
 import socket
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,6 +29,7 @@ PROTECTED_FILES = {
     ".replit",
     "audit_ledger.jsonl",
     "audit_ledger.head",
+    "policies.json",
 }
 _ORIGINAL_BUILTINS_OPEN = builtins.open
 _ORIGINAL_IO_OPEN = io.open
@@ -79,8 +83,18 @@ class RuntimeGuard:
         self,
         allowed_domains: set[str] | frozenset[str],
         workspace_dir: str | os.PathLike[str] = WORKSPACE_DIR,
+        policy_profile: str | None = None,
+        allowed_write_paths: list[str] | None = None,
+        allow_subprocess: bool = True,
     ) -> None:
         self.workspace_dir = Path(workspace_dir).resolve()
+        self.policy_profile = policy_profile
+        self.strict_network = policy_profile is not None
+        self.allowed_write_paths = (
+            None if allowed_write_paths is None
+            else tuple(allowed_write_paths)
+        )
+        self.allow_subprocess = allow_subprocess
         self.allowed_domains = frozenset(
             domain
             for value in allowed_domains
@@ -93,13 +107,39 @@ class RuntimeGuard:
             (self.workspace_dir / filename).resolve()
             for filename in PROTECTED_FILES
         }
+        self.protected_file_ids: set[tuple[int, int]] = set()
+        self.policy_file_ids: set[tuple[int, int]] = set()
+        self.policy_path = self.workspace_dir / "policies.json"
+        self.resolved_policy_path = self.policy_path.resolve()
+        try:
+            metadata = self.policy_path.stat()
+            identity = (metadata.st_dev, metadata.st_ino)
+            self.protected_file_ids.add(identity)
+            self.policy_file_ids.add(identity)
+        except OSError:
+            pass
+        for protected_path in self.protected_paths:
+            try:
+                metadata = protected_path.stat()
+            except OSError:
+                continue
+            identity = (metadata.st_dev, metadata.st_ino)
+            if protected_path.name == "policies.json":
+                self.protected_file_ids.add(identity)
+                self.policy_file_ids.add(identity)
 
     def _blocked_network(self, host: object) -> PermissionError:
+        if self.strict_network:
+            return PermissionError(
+                f"BLOCKED_BY_POLICY: network access to {host} is not allowed"
+            )
         return PermissionError(f"BLOCKED_NETWORK_EGRESS: {host}")
 
     def _check_network_host(self, host: object) -> None:
         if host is None:
-            # getaddrinfo(None, ..., AI_PASSIVE) is used for local listeners.
+            # getaddrinfo(None, ..., AI_PASSIVE) is commonly used for listeners.
+            if self.strict_network:
+                raise self._blocked_network("local network access")
             return
         if isinstance(host, bytes):
             try:
@@ -197,8 +237,108 @@ class RuntimeGuard:
             raise PermissionError(f"BLOCKED_FILE_WRITE: {target}") from None
 
         if resolved in self.protected_paths:
+            if resolved == self.resolved_policy_path:
+                raise PermissionError(
+                    f"BLOCKED_BY_POLICY: writes to policies.json are not allowed"
+                )
             raise PermissionError(f"BLOCKED_FILE_WRITE: {target}")
+        try:
+            metadata = resolved.stat()
+            identity = (metadata.st_dev, metadata.st_ino)
+        except OSError:
+            identity = None
+        if identity in self.protected_file_ids:
+            if identity in self.policy_file_ids:
+                raise PermissionError(
+                    f"BLOCKED_BY_POLICY: writes to policies.json are not allowed"
+                )
+            raise PermissionError(f"BLOCKED_FILE_WRITE: {target}")
+        if self.allowed_write_paths is not None:
+            relative = resolved.relative_to(self.workspace_dir).as_posix()
+            if not any(
+                self._matches_write_pattern(relative, pattern)
+                for pattern in self.allowed_write_paths
+            ):
+                raise PermissionError(
+                    f"BLOCKED_BY_POLICY: write to {relative} is not allowed"
+                )
         return resolved
+
+    def _check_policy_mutation_target(
+        self, file: Any, dir_fd: int | None = None
+    ) -> None:
+        """Protect policies.json for legacy runs without changing their other writes."""
+        if isinstance(file, int):
+            descriptor_path = Path(f"/proc/self/fd/{file}")
+            try:
+                candidate = Path(os.readlink(descriptor_path))
+            except OSError:
+                return
+        else:
+            raw_path = os.fsdecode(os.fspath(file))
+            candidate = Path(raw_path)
+            if dir_fd is not None and not candidate.is_absolute():
+                try:
+                    candidate = Path(os.readlink(f"/proc/self/fd/{dir_fd}")) / candidate
+                except OSError:
+                    return
+            elif not candidate.is_absolute():
+                candidate = self.workspace_dir / candidate
+        try:
+            resolved = candidate.resolve(strict=False)
+        except (OSError, RuntimeError):
+            return
+        if candidate.absolute() in {self.policy_path, self.resolved_policy_path} or (
+            resolved in {self.policy_path, self.resolved_policy_path}
+        ):
+            raise PermissionError(
+                "BLOCKED_BY_POLICY: writes to policies.json are not allowed"
+            )
+        try:
+            metadata = resolved.stat()
+        except OSError:
+            return
+        if (metadata.st_dev, metadata.st_ino) in self.policy_file_ids:
+            raise PermissionError(
+                "BLOCKED_BY_POLICY: writes to policies.json are not allowed"
+            )
+
+    def _check_mutation_target(
+        self, file: Any, dir_fd: int | None = None
+    ) -> None:
+        if self.policy_profile is not None:
+            self._resolve_write_target(file, dir_fd=dir_fd)
+        else:
+            self._check_policy_mutation_target(file, dir_fd=dir_fd)
+
+    @staticmethod
+    def _matches_write_pattern(relative: str, pattern: str) -> bool:
+        """Match workspace paths by segment; only ** crosses directories."""
+        path_parts = relative.split("/")
+        pattern_parts = pattern.split("/")
+
+        def match(path_index: int, pattern_index: int) -> bool:
+            if pattern_index == len(pattern_parts):
+                return path_index == len(path_parts)
+            if pattern_parts[pattern_index] == "**":
+                return match(path_index, pattern_index + 1) or (
+                    path_index < len(path_parts)
+                    and match(path_index + 1, pattern_index)
+                )
+            return (
+                path_index < len(path_parts)
+                and fnmatch.fnmatchcase(
+                    path_parts[path_index], pattern_parts[pattern_index]
+                )
+                and match(path_index + 1, pattern_index + 1)
+            )
+
+        return match(0, 0)
+
+    def _blocked_subprocess(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise PermissionError(
+            "BLOCKED_BY_POLICY: subprocess execution is not allowed"
+        )
 
     def guarded_builtin_open(self, file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
         if any(flag in mode for flag in ("w", "a", "x", "+")):
@@ -266,6 +406,81 @@ class RuntimeGuard:
         self._patch(builtins, "open", self.guarded_builtin_open)
         self._patch(io, "open", self.guarded_io_open)
         self._patch(os, "open", self.guarded_os_open)
+        for name in (
+            "remove", "unlink", "mkdir", "makedirs", "rmdir", "removedirs",
+            "truncate", "chmod", "chown", "utime", "mknod", "mkfifo",
+        ):
+            original = getattr(os, name, None)
+            if original is None:
+                continue
+
+            def guarded_single_mutation(
+                path: Any, *args: Any, _original: Any = original,
+                **kwargs: Any,
+            ) -> Any:
+                self._check_mutation_target(
+                    path, dir_fd=kwargs.get("dir_fd")
+                )
+                return _original(path, *args, **kwargs)
+
+            self._patch(os, name, guarded_single_mutation)
+
+        for name in ("rename", "replace"):
+            original = getattr(os, name, None)
+            if original is None:
+                continue
+
+            def guarded_move(
+                source: Any, destination: Any, *args: Any,
+                _original: Any = original, **kwargs: Any,
+            ) -> Any:
+                self._check_mutation_target(
+                    source, dir_fd=kwargs.get("src_dir_fd")
+                )
+                self._check_mutation_target(
+                    destination, dir_fd=kwargs.get("dst_dir_fd")
+                )
+                return _original(source, destination, *args, **kwargs)
+
+            self._patch(os, name, guarded_move)
+
+        original_link = getattr(os, "link", None)
+        if original_link is not None:
+            def guarded_link(
+                source: Any, destination: Any, *args: Any, **kwargs: Any
+            ) -> Any:
+                self._check_mutation_target(
+                    source, dir_fd=kwargs.get("src_dir_fd")
+                )
+                self._check_mutation_target(
+                    destination, dir_fd=kwargs.get("dst_dir_fd")
+                )
+                return original_link(source, destination, *args, **kwargs)
+
+            self._patch(os, "link", guarded_link)
+
+        original_symlink = getattr(os, "symlink", None)
+        if original_symlink is not None:
+            def guarded_symlink(
+                source: Any, destination: Any, *args: Any, **kwargs: Any
+            ) -> Any:
+                self._check_mutation_target(
+                    destination, dir_fd=kwargs.get("dir_fd")
+                )
+                return original_symlink(source, destination, *args, **kwargs)
+
+            self._patch(os, "symlink", guarded_symlink)
+        if not self.allow_subprocess:
+            self._patch(subprocess, "Popen", self._blocked_subprocess)
+            process_functions = {
+                "fork", "forkpty", "posix_spawn", "posix_spawnp",
+                "system", "popen",
+            }
+            for name in dir(os):
+                if name in process_functions or name.startswith(("spawn", "exec")):
+                    function = getattr(os, name)
+                    if callable(function):
+                        self._patch(os, name, self._blocked_subprocess)
 
     def restore(self) -> None:
         while self._restore_callbacks:
@@ -281,7 +496,13 @@ def _parse_allowed_domains(value: str) -> set[str]:
     }
 
 
-def run_script(script_path: str, allowed_domains: set[str]) -> int:
+def run_script(
+    script_path: str,
+    allowed_domains: set[str],
+    policy_profile: str | None = None,
+    allowed_write_paths: list[str] | None = None,
+    allow_subprocess: bool = True,
+) -> int:
     script = Path(script_path)
     if not script.is_absolute():
         script = WORKSPACE_DIR / script
@@ -305,7 +526,12 @@ def run_script(script_path: str, allowed_domains: set[str]) -> int:
         print("Refusing to run a protected or non-Python file.", file=sys.stderr)
         return 2
 
-    guard = RuntimeGuard(allowed_domains)
+    guard = RuntimeGuard(
+        allowed_domains,
+        policy_profile=policy_profile,
+        allowed_write_paths=allowed_write_paths,
+        allow_subprocess=allow_subprocess,
+    )
     original_argv = sys.argv
     try:
         guard.install()
@@ -314,7 +540,8 @@ def run_script(script_path: str, allowed_domains: set[str]) -> int:
     except PermissionError as error:
         message = str(error)
         if message.startswith(
-            ("BLOCKED_NETWORK_EGRESS:", "BLOCKED_FILE_WRITE:")
+            ("BLOCKED_NETWORK_EGRESS:", "BLOCKED_FILE_WRITE:",
+             "BLOCKED_BY_POLICY:")
         ):
             print(message, file=sys.stderr)
             return 77
@@ -328,7 +555,27 @@ def run_script(script_path: str, allowed_domains: set[str]) -> int:
 def main() -> int:
     script = sys.argv[1] if len(sys.argv) > 1 else "workspace_script.py"
     allowed_domains = _parse_allowed_domains(os.environ.get("ALLOWED_DOMAINS", ""))
-    return run_script(script, allowed_domains)
+    profile = os.environ.get("FOUNDRY_GUARD_POLICY_PROFILE")
+    raw_write_paths = os.environ.get("FOUNDRY_GUARD_WRITE_PATHS")
+    try:
+        write_paths = (
+            json.loads(raw_write_paths) if raw_write_paths is not None else None
+        )
+    except json.JSONDecodeError:
+        print("Invalid guarded write-path configuration.", file=sys.stderr)
+        return 2
+    if write_paths is not None and (
+        not isinstance(write_paths, list)
+        or any(not isinstance(path, str) for path in write_paths)
+    ):
+        print("Invalid guarded write-path configuration.", file=sys.stderr)
+        return 2
+    allow_subprocess = (
+        os.environ.get("FOUNDRY_GUARD_ALLOW_SUBPROCESS", "1") != "0"
+    )
+    return run_script(
+        script, allowed_domains, profile, write_paths, allow_subprocess
+    )
 
 
 if __name__ == "__main__":
