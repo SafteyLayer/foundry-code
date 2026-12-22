@@ -1,0 +1,46 @@
+{
+  "default": {
+    "domains": [],
+    "write_paths": [],
+    "allow_subprocess": false
+  },
+  "hl_funding.py": {
+    "domains": [
+      "api.hyperliquid.xyz"
+    ],
+    "write_paths": [
+      "hl_funding.db",
+      "hl_funding.db-*"
+    ],
+    "allow_subprocess": false
+  },
+  "signal_watch.py": {
+    "domains": [],
+    "write_paths": [
+      "hl_funding.db",
+      "hl_funding.db-*"
+    ],
+    "allow_subprocess": false
+  },
+  "repo_auditor.py": {
+    "domains": [
+      "github.com",
+      "githubusercontent.com"
+    ],
+    "write_paths": [
+      "*.json",
+      "*.md"
+    ],
+    "allow_subprocess": false
+  },
+  "run_pipeline.py": {
+    "domains": [
+      "api.hyperliquid.xyz"
+    ],
+    "write_paths": [
+      "hl_funding.db",
+      "hl_funding.db-*"
+    ],
+    "allow_subprocess": true
+  }
+}
