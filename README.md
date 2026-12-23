@@ -1,52 +1,87 @@
-# Dolphin AI + Foundry-Guard
+# Foundry-Code
 
-A zero-cost, capability-governed Python AI coding and telemetry workstation. Dolphin AI pairs free-tier LLM routing (`gemini-3.5-flash-lite` + OpenRouter `:free` fallbacks) with deterministic **Foundry-Guard** runtime containment, AST/invariant contract verification (`/spec`), per-tool security passports (`policies.json`), and a tamper-evident SHA-256 execution ledger (`audit_ledger.jsonl`).
+**Zero-cost, capability-governed AI coding and quant terminal powered by Foundry-Guard — cannot leak .env secrets or execute unverified code.**
 
-> **Product roles:** Dolphin AI is a developer-facing, sandboxed CLI coding and quant workbench. Foundry-Guard is the separate drop-in B2B runtime broker and MCP proxy for production agents.
+Foundry-Code is a Python terminal coding assistant and quantitative-workbench launcher. It routes model requests through configured providers, checks generated scripts against `/spec` rules, and asks before granting AST-proposed script capabilities. Foundry-Guard enforces per-script network, file-write, `.env` read, and subprocess policies at Python runtime.
 
-## Core Architecture & Security Guarantees
-
-- **Zero-Cost Inference & Context Management:** Hard-locked to free-tier models with real-time token/cost accounting and deterministic sliding-window pruning (`/context`, 6 turns / 6,000 tokens).
-- **Foundry-Guard Runtime Containment (`guard_runner.py`):**
-  - Strips `os.environ` secrets before executing generated or saved scripts (`PATH`, `PYTHONPATH`, `LANG`, `LC_ALL`, `HOME` only).
-  - Redacts sensitive patterns and workspace paths from `stdout`/`stderr` before terminal display or LLM repair.
-  - Enforces Python-level socket egress allowlists and workspace-confined file-write protections (`main.py`, `guard_runner.py`, `policies.json`, and `audit_ledger.jsonl` are write-protected).
-- **Per-Tool Security Passports (`policies.json` + `/policy`):** Deny-by-default capability matrix restricting individual scripts to exact `domains`, relative `write_paths` globs, and `allow_subprocess` permissions.
-- **Contract-Checked Generation (`/spec` & `/plan`):** Validates `ast.parse` syntax and deterministic structural invariants (`def:`, `contains:`, `not_contains:`) with bounded 3-attempt auto-repair before exposing code to `[R]un`.
-- **Transparent Editing & Rollback (`/load`, `/diff`, `/save`, `/undo`):** Displays color-coded unified diffs before execution/save, creates automatic `.bak` snapshots on overwrite, and supports one-command rollback.
-- **Tamper-Evident Audit Ledger (`audit_ledger.jsonl` + `/audit`):** Append-only SHA-256 hash-chained log recording code candidates, spec failures, confirmed saves, rollbacks, and governed `/tool` executions.
-- **Read-Only Telemetry Analytics (`/db`):** Executes bounded `SELECT`/`WITH` queries in SQLite read-only URI mode (`mode=ro`).
-
-## Quickstart
+## 60-second quickstart
 
 ```bash
-# Launch interactive menu (defaults to Dolphin AI after 5s)
-python start.py
+# Clone the repository (replace the URL with your repository URL)
+git clone <repository-url> foundry-code
+cd foundry-code
 
-# Or start Dolphin AI directly
-python main.py
+# Install the one existing terminal UI dependency
+python3 -m pip install 'rich>=13.7,<15'
+
+# Run the deterministic, zero-network security self-test
+python3 start.py --demo
+
+# Start the launcher; choose option 1 or wait five seconds
+python3 start.py
 ```
 
-### CLI Commands
+The assistant needs one configured provider to answer model requests. Add provider settings to your environment or Replit Secrets before starting:
+
+| Provider | Configuration | Default model |
+| :--- | :--- | :--- |
+| Gemini | `GEMINI_API_KEY` | `gemini-3.5-flash-lite` |
+| Groq | `GROQ_API_KEY` | `llama-3.3-70b-versatile` |
+| OpenRouter | `OPENROUTER_API_KEY` | `qwen/qwen3-coder:free` |
+| OpenAI-compatible | `OPENAI_BASE_URL`, optional `OPENAI_API_KEY`, optional `OPENAI_MODEL` | `local-model` |
+| Ollama | Reachable `OLLAMA_BASE_URL` (defaults to `http://localhost:11434`), optional `OLLAMA_MODEL` | `qwen2.5-coder:7b` |
+
+Startup selects the first available provider in that order. Ollama discovery uses a 0.2-second local reachability probe. Configure only endpoints you trust. Provider usage may incur charges depending on your account and endpoint.
+
+## Security and execution
+
+- Generated code is syntax-checked and repaired against active specifications before it is offered for execution.
+- Before running generated code, Foundry-Code displays an AST-derived capability proposal. Saving it creates or updates the named `policies.json` entry. Declining uses the deny-by-default policy.
+- `/tool` asks to save a proposal when the script has no named passport. Existing named passports run without being replaced.
+- Foundry-Guard restricts network egress and writes to workspace paths according to the active passport. It blocks reads of `.env`.
+- Guarded subprocesses receive only `PATH`, `PYTHONPATH`, `LANG`, `LC_ALL`, and `HOME` when available; provider API keys and other environment variables are excluded. Output is redacted before display or model repair.
+- `/audit` verifies the append-only SHA-256 execution chain. The demo runs in a temporary directory and makes no external network requests.
+- These are Python-level runtime checks, not an operating-system sandbox. Review scripts before running them.
+
+## Command reference
 
 | Command | Purpose |
 | :--- | :--- |
-| `/code <prompt>` | Generate or patch `workspace_script.py` against active `/spec` rules |
-| `/plan <goal>` | Decompose a goal into 2–4 milestones, build iteratively, and verify `/spec` contracts |
-| `/load <file>` | Load a workspace script into `workspace_script.py` and conversation context |
-| `/diff [file]` | View color-coded unified line diffs against the loaded or baseline script |
-| `/save <file>` | Save `workspace_script.py` to `<file>` (automatically backing up existing files to `.bak`) |
-| `/undo [file]` | Restore `<file>` from `<file>.bak` and record a `rollback_restore` audit event |
-| `/spec <rule>` | Add an invariant (`def:<fn>`, `contains:<str>`, `not_contains:<str>`, or plain text) |
-| `/policy [cmd]` | Manage per-tool capability passports (`init`, `list`, `show <file>`) |
-| `/tool <file> [args]` | Execute a saved script under Foundry-Guard and its `policies.json` passport |
-| `/db [sql]` | Inspect SQLite tables or run read-only `SELECT`/`WITH` queries on `hl_funding.db` |
-| `/audit` | Verify the full SHA-256 hash chain in `audit_ledger.jsonl` and show recent entries |
+| `/code <prompt>` | Generate or update `workspace_script.py`, validating active specification rules. |
+| `/plan <goal>` | Build a bounded 2–4 milestone plan and verify the completed script before review. |
+| `/load <file>` | Load a workspace Python file into `workspace_script.py` and the next code request's context. |
+| `/diff [file]` | Show a unified diff against the loaded snapshot or a workspace file. |
+| `/save <file>` | Save `workspace_script.py`; confirm overwrites and keep the previous bytes in `<file>.bak`. |
+| `/undo [file]` | Restore a `.bak` backup and record the rollback in the audit ledger. |
+| `/spec <rule>` | Add a requirement: `def:<name>`, `contains:<text>`, `not_contains:<text>`, or plain text. |
+| `/spec clear` | Remove all active specification rules. |
+| `/specs` | List active specification rules. |
+| `/policy` or `/policy list` | List configured capability passports. |
+| `/policy show <file>` | Show a script's named passport or default fallback. |
+| `/policy init` | Create a deny-by-default `policies.json` without overwriting an existing file. |
+| `/tool <file> [args...]` | Run a workspace Python script through Foundry-Guard and its passport. |
+| `/db [file.db] tables` | List tables, columns, and row counts in a workspace SQLite database. |
+| `/db [file.db] <SELECT\|WITH query>` | Run a read-only query, capped at 25 rows unless the query has a top-level `LIMIT`. |
+| `/audit` | Verify the full SHA-256 chain and display recent audit records. |
+| `/model` | List provider availability, default models, and the active selection. |
+| `/model gemini` / `/model groq` | Select that configured provider's default model. |
+| `/model qwen` | Select OpenRouter's Qwen free model. |
+| `/model ollama [model_name]` | Select reachable Ollama and optionally override its model. |
+| `/model provider:model-id` | Select a specific model on a configured provider. |
+| `/context` | Show retained conversation turns and estimated token usage. |
+| `/clear` | Clear conversation history without resetting session usage totals. |
+| `/demo` | Run the offline specification, policy, `.env`, and audit self-test. |
+| `/help` | Show the in-terminal command and security guide. |
+| `/exit` or `/quit` | Exit Foundry-Code. |
 
-## Included Zero-Dependency Tools
+## Launcher options
 
-- **`hl_funding.py`:** Hyperliquid perpetual funding rate scanner (`OI >= $5M`, `24h Vol >= $1M`) with SQLite logging (`hl_funding.db`) and startup delta seeding.
-- **`signal_watch.py`:** Offline anomaly & divergence detector (`EXTREME_FUNDING`, `FUNDING_SPIKE`, `SHORT_SQUEEZE_SETUP`) writing deduplicated alerts to `hl_funding.db`.
-- **`backtest_signals.py`:** Measures `+1h`, `+4h`, and `+24h` mark-price returns following triggered alerts in `hl_funding.db`.
-- **`run_pipeline.py`:** Automated ingest + alert runner (`--once` or `--interval N` continuous loop).
-- **`repo_auditor.py`:** Concurrent local & GitHub security scanner with regex secret detection, Shannon entropy analysis, secret masking, and `.json`/`.md` report export.
+`python3 start.py` opens a five-second menu. Option 1 starts Foundry-Code; options 2–4 run the existing crypto pipeline or local repository scan; option 5 runs the offline security demo. `python3 start.py --demo` starts that demo directly. You can also run `python3 main.py` or `python3 main.py --demo`.
+
+## Included tools
+
+- `hl_funding.py`: Hyperliquid perpetual funding-rate scanner with SQLite logging.
+- `signal_watch.py`: Offline funding anomaly and divergence detector.
+- `backtest_signals.py`: Measures subsequent mark-price returns for triggered alerts.
+- `run_pipeline.py`: Runs the ingest and alert pipeline once or continuously.
+- `repo_auditor.py`: Scans the local repository and optionally GitHub for security issues.

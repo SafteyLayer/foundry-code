@@ -17,6 +17,9 @@ class AuditAndToolTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
+        confirm = patch.object(main.Confirm, "ask", return_value=False)
+        confirm.start()
+        self.addCleanup(confirm.stop)
         self.workspace = Path(self.temporary.name) / "workspace"
         self.workspace.mkdir()
         self.ledger = self.workspace / "audit_ledger.jsonl"
@@ -64,6 +67,13 @@ class AuditAndToolTests(unittest.TestCase):
     def test_tool_forwards_arguments_domains_and_only_allowlisted_environment(self):
         secret = "output-secret-value"
         (self.workspace / "tool.py").write_text("pass\n", encoding="utf-8")
+        (self.workspace / "policies.json").write_text(json.dumps({
+            "tool.py": {
+                "domains": ["docs.example"],
+                "write_paths": [],
+                "allow_subprocess": False,
+            }
+        }), encoding="utf-8")
         completed = subprocess.CompletedProcess(
             args=["python"], returncode=0,
             stdout=f"printed {secret}", stderr=f"error {secret}",
@@ -93,8 +103,7 @@ class AuditAndToolTests(unittest.TestCase):
         self.assertNotIn("UNRELATED_SETTING", environment)
         domains = environment[main.ALLOWED_DOMAINS_ENV].split(",")
         self.assertIn("docs.example", domains)
-        self.assertIn("api.coingecko.com", domains)
-        self.assertIn("corp.example", domains)
+        self.assertEqual(domains, ["docs.example"])
         rendered = " ".join(
             str(args[0].renderable)
             if args and isinstance(args[0], main.Panel)
@@ -197,7 +206,7 @@ class AuditAndToolTests(unittest.TestCase):
 
     def test_launcher_routes_option_five_to_noninteractive_demo(self):
         self.assertEqual(start.OPTIONS["5"], (
-            "Governed security and audit demo", ["main.py", "--demo"]
+            "Offline Foundry-Guard demo", ["main.py", "--demo"]
         ))
         with (
             patch.object(start, "choose_option", return_value="5"),
@@ -214,17 +223,21 @@ class AuditAndToolTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-1], "--demo")
         self.assertEqual(run.call_args.kwargs["cwd"], start.PROJECT_ROOT)
 
-    def test_governed_demo_runs_guarded_tool_and_verifies_ledger(self):
+    def test_offline_demo_runs_spec_policy_env_and_audit_checks(self):
         shutil.copyfile(
             Path(main.__file__).with_name("guard_runner.py"),
             self.workspace / "guard_runner.py",
         )
-        shutil.copyfile(
-            Path(main.__file__).with_name("repo_auditor.py"),
-            self.workspace / "repo_auditor.py",
-        )
         output = io.StringIO()
-        console = main.Console(file=output, width=120, color_system=None)
+        console = main.Console(
+            file=output,
+            width=120,
+            color_system=None,
+            theme=main.Theme({
+                "info": "cyan", "success": "green", "warning": "yellow",
+                "error": "bold red",
+            }),
+        )
         with (
             patch.object(main, "RUNNER_PATH", self.workspace / "guard_runner.py"),
             patch.object(main, "CONSOLE", console),
@@ -233,18 +246,14 @@ class AuditAndToolTests(unittest.TestCase):
             self.assertEqual(main.main(["--demo"]), 0)
         assistant_class.assert_not_called()
 
-        verification = main.verify_audit_ledger()
-        self.assertTrue(verification["valid"])
-        self.assertEqual(len(verification["entries"]), 1)
-        entry = verification["entries"][0]
-        self.assertEqual(entry["event"], "tool_execution")
-        self.assertEqual(entry["script"], "repo_auditor.py")
-        self.assertEqual(entry["policy_profile"], "repo_auditor.py")
-        self.assertEqual(entry["exit_code"], 0)
         rendered = output.getvalue()
         self.assertIn("SHA-256 receipt:", rendered)
         self.assertIn("Audit chain verified", rendered)
-        self.assertIn("Governed demo completed successfully", rendered)
+        self.assertIn("6 total record(s)", rendered)
+        self.assertIn("Verified repaired script ran successfully", rendered)
+        self.assertIn("Foundry-Code offline demo completed successfully", rendered)
+        self.assertIn("Unauthorized domain was blocked", rendered)
+        self.assertIn(".env read was blocked", rendered)
 
     def test_policy_list_show_and_default_fallback_are_readable(self):
         (self.workspace / "policies.json").write_text(
@@ -329,7 +338,7 @@ class AuditAndToolTests(unittest.TestCase):
         self.assertEqual(entries[0]["policy_profile"], "report.py")
         self.assertTrue(main.verify_audit_ledger()["valid"])
 
-    def test_default_and_no_profile_are_audited_without_changing_fallback_domains(self):
+    def test_declined_passport_uses_deny_by_default_and_is_audited(self):
         (self.workspace / "report.py").write_text("pass\n", encoding="utf-8")
         completed = subprocess.CompletedProcess(
             args=["python"], returncode=0, stdout="", stderr=""
@@ -340,11 +349,14 @@ class AuditAndToolTests(unittest.TestCase):
             patch.object(main.CONSOLE, "print"),
         ):
             main._handle_tool_command("report.py https://argument.example/data")
-        fallback_domains = run.call_args.kwargs["env"][main.ALLOWED_DOMAINS_ENV]
-        self.assertIn("argument.example", fallback_domains)
-        self.assertNotIn(main.POLICY_PROFILE_ENV, run.call_args.kwargs["env"])
+        child_environment = run.call_args.kwargs["env"]
+        self.assertEqual(child_environment[main.ALLOWED_DOMAINS_ENV], "")
+        self.assertEqual(child_environment[main.POLICY_PROFILE_ENV], "default")
         self.assertEqual(
-            main.verify_audit_ledger()["entries"][0]["policy_profile"], "none"
+            json.loads(child_environment[main.POLICY_WRITE_PATHS_ENV]), []
+        )
+        self.assertEqual(
+            main.verify_audit_ledger()["entries"][0]["policy_profile"], "default"
         )
 
         (self.workspace / "policies.json").write_text(

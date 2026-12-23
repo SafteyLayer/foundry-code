@@ -13,14 +13,18 @@ import keyword
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from rich.console import Console
 from rich.panel import Panel
@@ -165,20 +169,48 @@ PROVIDERS = {
             "chat/completions"
         ),
     },
+    "groq": {
+        "key": "GROQ_API_KEY",
+        "default_model": "llama-3.3-70b-versatile",
+        "endpoint": "https://api.groq.com/openai/v1/chat/completions",
+    },
     "openrouter": {
         "key": "OPENROUTER_API_KEY",
-        "default_model": "qwen/qwen-2.5-coder-32b-instruct:free",
+        "default_model": "qwen/qwen3-coder:free",
         "endpoint": "https://openrouter.ai/api/v1/chat/completions",
     },
+    "openai": {
+        "key": "OPENAI_API_KEY",
+        "default_model": "local-model",
+        "endpoint": "",
+    },
+    "ollama": {
+        "key": "",
+        "default_model": "qwen2.5-coder:7b",
+        "endpoint": "",
+    },
 }
-PROVIDER_ORDER = ("gemini", "openrouter")
+PROVIDER_ORDER = ("gemini", "groq", "openrouter", "openai", "ollama")
 FREE_MODELS = {
     "gemini": ("gemini-3.5-flash-lite",),
+    "groq": ("llama-3.3-70b-versatile",),
     "openrouter": (
+        "qwen/qwen3-coder:free",
         "qwen/qwen-2.5-coder-32b-instruct:free",
         "meta-llama/llama-3.3-70b-instruct:free",
     ),
+    "openai": ("local-model",),
+    "ollama": ("qwen2.5-coder:7b",),
 }
+FOUNDRY_CODE_SUBTITLE = (
+    "Zero-cost, capability-governed AI coding and quant terminal powered by "
+    "Foundry-Guard — cannot leak .env secrets or execute unverified code."
+)
+FOUNDRY_CODE_GUIDANCE = (
+    "Ask naturally, or use /code <prompt> to build a Python script. Review the "
+    "diff, then choose Run or Save. Type /help to see commands and security controls."
+)
+OLLAMA_PROBE_TIMEOUT_SECONDS = 0.2
 
 
 class AssistantError(Exception):
@@ -561,19 +593,87 @@ def _is_traceback_repair_request(text: str) -> bool:
     return "captured stderr / traceback:" in lowered or "traceback below" in lowered
 
 
+def _chat_completions_endpoint(base_url: str) -> str:
+    """Normalize an OpenAI-compatible base URL to its chat-completions route."""
+    base_url = base_url.strip().rstrip("/")
+    if base_url.endswith("/chat/completions"):
+        return base_url
+    if base_url.endswith("/v1"):
+        return f"{base_url}/chat/completions"
+    return f"{base_url}/v1/chat/completions"
+
+
+def _ollama_is_reachable(base_url: str) -> bool:
+    """Probe only the configured local Ollama endpoint with a short timeout."""
+    probe_url = f"{base_url.rstrip('/')}/api/tags"
+    try:
+        with urllib.request.urlopen(probe_url, timeout=OLLAMA_PROBE_TIMEOUT_SECONDS):
+            return True
+    except urllib.error.HTTPError:
+        # An HTTP response (even an unsupported route) proves the server is up.
+        return True
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return False
+
+
+def _discover_providers(
+    environment: dict[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    """Return configured credentials and endpoint overrides in priority order."""
+    environment = os.environ if environment is None else environment
+    keys: dict[str, str] = {}
+    configs: dict[str, dict[str, str]] = {}
+    for provider in ("gemini", "groq", "openrouter"):
+        config = PROVIDERS[provider]
+        key = environment.get(config["key"], "").strip()
+        if key:
+            keys[provider] = key
+            configs[provider] = dict(config)
+
+    custom_base = environment.get("OPENAI_BASE_URL", "").strip()
+    custom_key = environment.get("OPENAI_API_KEY", "").strip()
+    if custom_base and (custom_key or custom_base):
+        parsed = urllib.parse.urlsplit(custom_base)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            keys["openai"] = custom_key or "local"
+            configs["openai"] = {
+                **PROVIDERS["openai"],
+                "endpoint": _chat_completions_endpoint(custom_base),
+                "default_model": environment.get("OPENAI_MODEL", "").strip()
+                or "local-model",
+            }
+
+    ollama_base = environment.get(
+        "OLLAMA_BASE_URL", "http://localhost:11434"
+    ).strip().rstrip("/")
+    parsed_ollama = urllib.parse.urlsplit(ollama_base)
+    if (
+        parsed_ollama.scheme in {"http", "https"}
+        and parsed_ollama.netloc
+        and _ollama_is_reachable(ollama_base)
+    ):
+        keys["ollama"] = ""
+        configs["ollama"] = {
+            **PROVIDERS["ollama"],
+            "endpoint": _chat_completions_endpoint(ollama_base),
+            "default_model": environment.get("OLLAMA_MODEL", "").strip()
+            or PROVIDERS["ollama"]["default_model"],
+        }
+    return keys, configs
+
+
 class CodingAssistant:
     def __init__(self) -> None:
-        self.keys = {
-            provider: os.environ.get(config["key"], "").strip()
-            for provider, config in PROVIDERS.items()
-            if os.environ.get(config["key"], "").strip()
-        }
+        self.keys, self.provider_configs = _discover_providers()
         self.messages: list[dict[str, str]] = []
         self.active_specs: list[str] = []
         self.provider = next(
-            (name for name in PROVIDER_ORDER if name in self.keys), ""
+            (name for name in PROVIDER_ORDER if name in self.provider_configs), ""
         )
-        self.model = PROVIDERS[self.provider]["default_model"] if self.provider else ""
+        self.model = (
+            self.provider_configs[self.provider]["default_model"]
+            if self.provider else ""
+        )
         self.total_input_tokens = 0
         self.total_output_tokens = 0
         self._last_request_is_code = False
@@ -671,35 +771,67 @@ class CodingAssistant:
     def ensure_configured(self) -> None:
         if not self.keys:
             raise AssistantError(
-                "No free-tier API key is configured. Add GEMINI_API_KEY or "
-                "OPENROUTER_API_KEY to Replit Secrets, then restart this CLI."
+                "No provider is available. Configure GEMINI_API_KEY, GROQ_API_KEY, "
+                "OPENROUTER_API_KEY, OPENAI_BASE_URL, or a reachable Ollama server."
             )
 
     def available_providers(self) -> list[str]:
-        return [name for name in PROVIDER_ORDER if name in self.keys]
+        return [
+            name for name in PROVIDER_ORDER if name in self.provider_configs
+        ]
 
     def select_model(self, selection: str) -> None:
         selection = selection.strip()
         if not selection:
             self.show_models()
             return
+        alias_parts = selection.split(maxsplit=1)
+        alias = alias_parts[0].lower()
+        if alias in {"gemini", "groq", "openrouter", "openai", "ollama", "qwen"}:
+            provider = "openrouter" if alias == "qwen" else alias
+            if provider not in self.provider_configs:
+                if provider == "ollama":
+                    raise AssistantError(
+                        "Ollama is not reachable at OLLAMA_BASE_URL."
+                    )
+                raise AssistantError(
+                    f"Provider {provider} is not configured or available."
+                )
+            model = (
+                alias_parts[1].strip()
+                if len(alias_parts) > 1 else
+                self.provider_configs[provider]["default_model"]
+            )
+            if model.lower().startswith("qwen") and alias == "qwen":
+                provider = "openrouter"
+                if provider not in self.provider_configs:
+                    raise AssistantError("OpenRouter is not configured.")
+                if len(alias_parts) == 1:
+                    model = self.provider_configs[provider]["default_model"]
+            if provider in {"gemini", "openrouter"} and not _is_free_model(
+                provider, model
+            ):
+                raise AssistantError(
+                    "Only the configured free-tier models are enabled to prevent "
+                    "accidental paid API usage."
+                )
+            self.provider, self.model = provider, model
+            CONSOLE.print(f"Using [success]{provider}:{model}[/success]")
+            return
         if ":" not in selection:
             raise AssistantError(
-                "Use `/model provider:model-id`, for example "
-                "`/model gemini:gemini-3.5-flash-lite` or "
-                "`/model openrouter:qwen/qwen-2.5-coder-32b-instruct:free`."
+                "Use `/model gemini`, `/model groq`, `/model qwen`, "
+                "`/model ollama [model_name]`, or `/model provider:model-id`."
             )
         provider, model = selection.split(":", 1)
         provider, model = provider.lower().strip(), model.strip()
         if provider not in PROVIDERS:
             raise AssistantError(f"Unknown provider: {provider}")
-        if provider not in self.keys:
-            raise AssistantError(
-                f"No {PROVIDERS[provider]['key']} is configured for {provider}."
-            )
+        if provider not in self.provider_configs:
+            raise AssistantError(f"Provider {provider} is not configured or available.")
         if not model:
             raise AssistantError("A model ID is required.")
-        if not _is_free_model(provider, model):
+        if provider in {"gemini", "openrouter"} and not _is_free_model(provider, model):
             raise AssistantError(
                 "Only the configured free-tier models are enabled to prevent "
                 "accidental paid API usage."
@@ -708,37 +840,47 @@ class CodingAssistant:
         CONSOLE.print(f"Using [success]{provider}:{model}[/success]")
 
     def show_models(self) -> None:
-        CONSOLE.print("\n[bold]Free-tier models[/bold]")
+        CONSOLE.print("\n[bold]Available model providers[/bold]")
         for provider in PROVIDER_ORDER:
-            for model in FREE_MODELS[provider]:
+            config = self.provider_configs.get(provider, PROVIDERS[provider])
+            for model in (
+                FREE_MODELS[provider]
+                if provider in {"gemini", "openrouter"}
+                else (config["default_model"],)
+            ):
                 current = (
                     " (active)"
                     if provider == self.provider and model == self.model else ""
                 )
                 key_status = (
-                    "key ready" if provider in self.keys
-                    else f"requires {PROVIDERS[provider]['key']}"
+                    "available" if provider in self.provider_configs
+                    else (
+                        "requires OPENAI_BASE_URL and optional OPENAI_API_KEY"
+                        if provider == "openai" else
+                        "requires a reachable Ollama server"
+                        if provider == "ollama" else
+                        f"requires {PROVIDERS[provider]['key']}"
+                    )
                 )
                 CONSOLE.print(
-                    f"  {provider}:{model} — $0.00 (Free Tier), "
+                    f"  {provider}:{model} — "
                     f"{key_status}{current}"
                 )
         CONSOLE.print(
-            "Switch with [cyan]/model provider:model-id[/cyan] "
-            "(choose one of the listed free-tier models). Provider quotas and "
-            "availability can change.\n"
+            "Switch with [cyan]/model gemini[/cyan], [cyan]/model groq[/cyan], "
+            "[cyan]/model qwen[/cyan], [cyan]/model ollama [model_name][/cyan], "
+            "or [cyan]/model provider:model-id[/cyan].\n"
         )
 
     def _request(self, provider: str, model: str) -> Completion:
-        config = PROVIDERS[provider]
-        key = self.keys[provider]
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {key}",
-        }
+        config = self.provider_configs[provider]
+        key = self.keys.get(provider, "")
+        headers = {"Content-Type": "application/json"}
+        if key and key != "local":
+            headers["Authorization"] = f"Bearer {key}"
         if provider == "openrouter":
             headers["HTTP-Referer"] = "https://replit.com/"
-            headers["X-Title"] = "Dolphin AI Coding Assistant"
+            headers["X-Title"] = "Foundry-Code"
         payload = {
             "model": model,
             "messages": [{
@@ -793,20 +935,31 @@ class CodingAssistant:
 
     def complete(self, *, is_code: bool) -> Completion:
         self._last_request_is_code = is_code
-        candidates = [(self.provider, self.model)]
-        candidates.extend(
-            (self.provider, model)
-            for model in FREE_MODELS[self.provider]
-            if model != self.model
-        )
+        candidates: list[tuple[str, str]] = []
+        if self.provider:
+            candidates.append((self.provider, self.model))
+            active_models = (
+                FREE_MODELS[self.provider]
+                if self.provider in {"gemini", "openrouter"}
+                else (self.provider_configs[self.provider]["default_model"],)
+            )
+            candidates.extend(
+                (self.provider, model)
+                for model in active_models if model != self.model
+            )
         for provider in PROVIDER_ORDER:
-            if provider == self.provider or provider not in self.keys:
+            if provider == self.provider or provider not in self.provider_configs:
                 continue
-            candidates.extend((provider, model) for model in FREE_MODELS[provider])
+            models = (
+                FREE_MODELS[provider]
+                if provider in {"gemini", "openrouter"}
+                else (self.provider_configs[provider]["default_model"],)
+            )
+            candidates.extend((provider, model) for model in models)
         errors: list[str] = []
         tried: set[tuple[str, str]] = set()
         for provider, model in candidates:
-            if provider not in self.keys or (provider, model) in tried:
+            if provider not in self.provider_configs or (provider, model) in tried:
                 continue
             tried.add((provider, model))
             try:
@@ -1067,6 +1220,206 @@ def _ensure_default_tool_policies() -> None:
             f"Could not create policies.json: {error}"
         ) from None
     _load_tool_policies()
+
+
+def _literal_string(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _safe_proposed_write_path(value: str) -> str | None:
+    value = value.strip()
+    candidate = Path(value)
+    if (
+        not value or "\0" in value or candidate.is_absolute()
+        or "\\" in value or ":" in value
+        or any(part == ".." for part in value.split("/"))
+    ):
+        return None
+    normalized = candidate.as_posix()
+    if normalized in {"", "."}:
+        return None
+    if normalized in {
+        "main.py", "guard_runner.py", "policies.json", "audit_ledger.jsonl",
+        "audit_ledger.head", ".env",
+    }:
+        return None
+    return normalized
+
+
+def propose_passport(source_code: str) -> dict[str, Any]:
+    """Infer conservative, literal capabilities from a Python script's AST."""
+    try:
+        tree = ast.parse(source_code)
+    except SyntaxError as error:
+        raise AssistantError(
+            f"Cannot propose a passport for invalid Python: {error.msg}."
+        ) from None
+
+    domains: set[str] = set()
+    write_paths: set[str] = set()
+    allow_subprocess = False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            imported = (
+                [alias.name for alias in node.names]
+                if isinstance(node, ast.Import) else [node.module or ""]
+            )
+            if any(name == "subprocess" or name.startswith("subprocess.")
+                   for name in imported):
+                allow_subprocess = True
+
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            value = node.value.strip()
+            url_matches = list(re.finditer(r"https?://[^\s'\"<>]+", value, re.I))
+            for url_match in url_matches:
+                try:
+                    hostname = urllib.parse.urlsplit(url_match.group(0)).hostname
+                except ValueError:
+                    hostname = None
+                domain = _normalize_domain(hostname or "")
+                if domain:
+                    domains.add(domain)
+            if not url_matches and "/" not in value and "\\" not in value:
+                match = DOMAIN_MENTION_RE.fullmatch(value)
+                if match:
+                    candidate = match.group("host")
+                    suffix = candidate.rsplit(".", 1)[-1].lower()
+                    if suffix not in {
+                        "py", "txt", "csv", "tsv", "json", "jsonl", "yaml",
+                        "yml", "toml", "ini", "cfg", "conf", "log", "md",
+                        "rst", "html", "htm", "css", "js", "ts", "xml",
+                        "sql", "db", "sqlite", "sqlite3", "bin", "dat",
+                        "pdf", "png", "jpg", "jpeg", "gif", "zip", "gz",
+                    }:
+                        domain = _normalize_domain(candidate)
+                        if domain:
+                            domains.add(domain)
+
+        if not isinstance(node, ast.Call):
+            continue
+        function = node.func
+        name = (
+            function.id if isinstance(function, ast.Name)
+            else function.attr if isinstance(function, ast.Attribute) else ""
+        )
+        if name in {"run", "Popen", "call", "check_call", "check_output"}:
+            if (
+                isinstance(function, ast.Attribute)
+                and isinstance(function.value, ast.Name)
+                and function.value.id == "subprocess"
+            ):
+                allow_subprocess = True
+
+        target: str | None = None
+        mode: str | None = None
+        if isinstance(function, ast.Name) and function.id == "open":
+            if node.args:
+                target = _literal_string(node.args[0])
+            if len(node.args) > 1:
+                mode = _literal_string(node.args[1])
+            for keyword_node in node.keywords:
+                if keyword_node.arg == "mode":
+                    mode = _literal_string(keyword_node.value)
+            if mode and any(flag in mode for flag in ("w", "a", "x", "+")):
+                safe_path = _safe_proposed_write_path(target or "")
+                if safe_path:
+                    write_paths.add(safe_path)
+
+        elif isinstance(function, ast.Attribute) and function.attr in {
+            "write_text", "write_bytes",
+        }:
+            path_call = function.value
+            if (
+                isinstance(path_call, ast.Call)
+                and isinstance(path_call.func, ast.Name)
+                and path_call.func.id in {"Path", "PurePath", "PurePosixPath"}
+                and path_call.args
+            ):
+                target = _literal_string(path_call.args[0])
+            safe_path = _safe_proposed_write_path(target or "")
+            if safe_path:
+                write_paths.add(safe_path)
+
+        elif (
+            isinstance(function, ast.Attribute)
+            and function.attr == "open"
+            and isinstance(function.value, ast.Call)
+            and isinstance(function.value.func, ast.Name)
+            and function.value.func.id in {"Path", "PurePath", "PurePosixPath"}
+            and function.value.args
+        ):
+            mode = "r"
+            for keyword_node in node.keywords:
+                if keyword_node.arg == "mode":
+                    mode = _literal_string(keyword_node.value)
+            if node.args:
+                mode = _literal_string(node.args[0])
+            if mode and any(flag in mode for flag in ("w", "a", "x", "+")):
+                target = _literal_string(function.value.args[0])
+                safe_path = _safe_proposed_write_path(target or "")
+                if safe_path:
+                    write_paths.add(safe_path)
+
+    return {
+        "domains": sorted(domains),
+        "write_paths": sorted(write_paths),
+        "allow_subprocess": allow_subprocess,
+    }
+
+
+def _save_passport(filename: str, passport: dict[str, Any]) -> dict[str, Any]:
+    """Persist a validated named passport without replacing other policies."""
+    filename = _normalize_policy_filename(filename)
+    normalized = _validate_policy_rule(filename, passport)
+    path = Path(WORKSPACE_DIR) / POLICIES_FILENAME
+    policies = _load_tool_policies()
+    policies[filename] = normalized
+    try:
+        path.write_text(
+            json.dumps(policies, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as error:
+        raise AssistantError(f"Could not save passport for {filename}: {error}") from None
+    return normalized
+
+
+def _select_passport_for_run(
+    filename: str,
+    source_code: str,
+    *,
+    always_propose: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Show an AST proposal and ask before granting a new named capability set."""
+    policies = _load_tool_policies()
+    exact_policy = policies.get(filename)
+    if exact_policy is not None and not always_propose:
+        return filename, exact_policy
+
+    proposal = propose_passport(source_code)
+    CONSOLE.print(Panel(
+        json.dumps(proposal, indent=2),
+        title=f"Proposed passport · {filename}",
+        border_style="cyan",
+    ))
+    if Confirm.ask(
+        f"Save this capability passport for {filename}?",
+        default=False,
+    ):
+        return filename, _save_passport(filename, proposal)
+
+    if exact_policy is not None:
+        return filename, exact_policy
+    fallback = policies.get("default") or {
+        "domains": [], "write_paths": [], "allow_subprocess": False,
+    }
+    CONSOLE.print(
+        "[warning]Proposal declined; the deny-by-default passport remains active."
+        "[/warning]"
+    )
+    return "default", fallback
 
 
 def _selected_tool_policy(
@@ -2236,11 +2589,14 @@ def _run_guarded_script(
 
 def _run_script(
     allowed_domains: tuple[str, ...] | None = None,
+    policy_profile: str | None = None,
+    policy: dict[str, Any] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     if allowed_domains is None:
         allowed_domains = configured_allowed_domains("")
     return _run_guarded_script(
-        SCRIPT_PATH, [], allowed_domains, "run_execution"
+        SCRIPT_PATH, [], allowed_domains, "run_execution",
+        policy_profile, policy,
     )
 
 
@@ -2255,12 +2611,19 @@ def _handle_tool_command(arguments: str) -> None:
     target = _resolve_tool_target(parsed[0])
     script_arguments = parsed[1:]
     policies = _load_tool_policies()
-    policy_profile, policy = _selected_tool_policy(target.name, policies)
-    allowed_domains = (
-        tuple(policy["domains"])
-        if policy is not None
-        else configured_allowed_domains(" ".join(script_arguments))
-    )
+    if target.name in policies:
+        policy_profile, policy = target.name, policies[target.name]
+    else:
+        try:
+            source_code = target.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise AssistantError(
+                f"Could not read {target.name} to propose its passport: {error}"
+            ) from None
+        policy_profile, policy = _select_passport_for_run(
+            target.name, source_code
+        )
+    allowed_domains = tuple(policy["domains"])
     result = _run_guarded_script(
         target, script_arguments, allowed_domains, "tool_execution",
         policy_profile, policy,
@@ -2333,11 +2696,9 @@ def _handle_generated_code(
     _show_code(code)
     traceback_repair_attempts = 0
     while True:
-        allowed_domains = _assistant_allowed_domains(assistant)
         choice = Prompt.ask(
-            "[R]un (allowed domains: "
-            + (", ".join(allowed_domains) or "none")
-            + "; secrets isolated; output redacted), [F]ix, or [C]ontinue",
+            "[R]un (review the proposed passport; secrets isolated; "
+            "output redacted), [F]ix, or [C]ontinue",
             choices=["r", "f", "c"],
             default="c",
             case_sensitive=False,
@@ -2366,7 +2727,12 @@ def _handle_generated_code(
             continue
 
         try:
-            result = _run_script(allowed_domains)
+            policy_profile, policy = _select_passport_for_run(
+                SCRIPT_PATH.name, code, always_propose=True
+            )
+            result = _run_script(
+                tuple(policy["domains"]), policy_profile, policy
+            )
             stdout = redact_sensitive_output(result.stdout or "")
             stderr_output = redact_sensitive_output(result.stderr or "")
             if stdout.strip():
@@ -2470,11 +2836,11 @@ def _show_help() -> None:
         "[cyan]/model provider:model-id[/cyan] selects a model · "
         "[cyan]/context[/cyan] shows retained history and limits · "
         "[cyan]/clear[/cyan] clears conversation context · "
+        "[cyan]/demo[/cyan] runs the offline Foundry-Guard self-test · "
         "[cyan]/help[/cyan] shows this guide · "
         "[cyan]/exit[/cyan] or [cyan]/quit[/cyan] exits\n\n"
-        "Free models: gemini:gemini-3.5-flash-lite, "
-        "openrouter:qwen/qwen-2.5-coder-32b-instruct:free, "
-        "openrouter:meta-llama/llama-3.3-70b-instruct:free.\n"
+        "Providers: Gemini, Groq, OpenRouter Qwen, a custom OpenAI-compatible "
+        "endpoint, and reachable local Ollama. Use `/model` to inspect options.\n"
         "Foundry-Guard permits domains named in the code prompt plus "
         "api.hyperliquid.xyz and api.coingecko.com. Add baseline domains "
         f"with {BASELINE_DOMAINS_ENV} (comma-separated). These are "
@@ -2485,73 +2851,164 @@ def _show_help() -> None:
 
 
 def run_governed_demo() -> int:
-    """Run the local security auditor through the governed tool execution path."""
-    auditor = Path(WORKSPACE_DIR) / "repo_auditor.py"
-    receipt = _script_sha256(auditor)
+    """Run deterministic Foundry-Guard checks in a disposable local workspace."""
     try:
-        _ensure_default_tool_policies()
-        initial = verify_audit_ledger()
-        if not initial["valid"]:
-            raise AssistantError(
-                f"Audit ledger is invalid at line {initial['line']}: "
-                f"{initial['error']}."
-            )
-        _handle_tool_command("repo_auditor.py --path .")
-        verification = verify_audit_ledger()
-        entries = verification["entries"]
-        new_entry = entries[-1] if len(entries) > len(initial["entries"]) else None
-        completed = bool(
-            verification["valid"]
-            and new_entry
-            and new_entry.get("event") == "tool_execution"
-            and new_entry.get("script") == "repo_auditor.py"
-            and new_entry.get("exit_code") == 0
-            and new_entry.get("script_sha256") == receipt
-        )
-        CONSOLE.print(f"SHA-256 receipt: {receipt or 'unavailable'}")
-        if verification["valid"]:
-            CONSOLE.print(
-                f"[success]Audit chain verified[/success] · "
-                f"{len(entries)} total record(s)"
-            )
-        else:
-            CONSOLE.print(
-                f"[error]Audit chain verification failed at line "
-                f"{verification['line']}: {verification['error']}[/error]"
-            )
-        if completed:
-            CONSOLE.print("[success]Governed demo completed successfully.[/success]")
-            return 0
-        CONSOLE.print(
-            "[error]Governed demo failed: the auditor did not complete "
-            "successfully with a verified receipt.[/error]"
-        )
+        with tempfile.TemporaryDirectory(prefix="foundry-code-demo-") as temporary:
+            workspace = Path(temporary)
+            runner = workspace / "guard_runner.py"
+            shutil.copyfile(RUNNER_PATH, runner)
+            script = workspace / "workspace_script.py"
+            env_file = workspace / ".env"
+            env_file.write_text("DEMO_SECRET=not-used\n", encoding="utf-8")
+            policies = workspace / POLICIES_FILENAME
+            policies.write_text(json.dumps({
+                "default": {
+                    "domains": [],
+                    "write_paths": [],
+                    "allow_subprocess": False,
+                }
+            }), encoding="utf-8")
+
+            class DemoAssistant:
+                active_specs = ["def:required"]
+
+                @staticmethod
+                def respond(_request: str, *, is_code: bool) -> Completion:
+                    if not is_code:
+                        raise AssertionError("Demo repair must use code mode.")
+                    return Completion(
+                        "```python\ndef required():\n    return 'verified'\n```",
+                        "offline-demo", "offline-demo", None, None,
+                    )
+
+            with (
+                patch.object(sys.modules[__name__], "WORKSPACE_DIR", str(workspace)),
+                patch.object(sys.modules[__name__], "SCRIPT_PATH", script),
+                patch.object(sys.modules[__name__], "RUNNER_PATH", runner),
+                patch.object(
+                    sys.modules[__name__], "AUDIT_LEDGER_PATH",
+                    workspace / "audit_ledger.jsonl",
+                ),
+                patch.object(
+                    sys.modules[__name__], "AUDIT_HEAD_PATH",
+                    workspace / "audit_ledger.head",
+                ),
+            ):
+                repaired = _ensure_spec_compliance(
+                    DemoAssistant(), "print('missing required function')\n"
+                )
+                spec_repaired = bool(
+                    repaired and not validate_script_specs(repaired, ["def:required"])
+                )
+                CONSOLE.print(
+                    "[success]/spec repair before execution passed[/success]"
+                    if spec_repaired else "[error]/spec repair failed[/error]"
+                )
+                repair_executed = False
+                if spec_repaired and repaired is not None:
+                    script.write_text(repaired, encoding="utf-8")
+                    repair_result = _run_guarded_script(
+                        script, [], (), "run_execution", "default",
+                        policy={
+                            "domains": [],
+                            "write_paths": [],
+                            "allow_subprocess": False,
+                        },
+                    )
+                    repair_executed = repair_result.returncode == 0
+                CONSOLE.print(
+                    "[success]Verified repaired script ran successfully[/success]"
+                    if repair_executed else
+                    "[error]Verified script execution failed[/error]"
+                )
+
+                network_script = workspace / "blocked_network.py"
+                network_script.write_text(
+                    "import socket\n"
+                    "socket.create_connection(('unapproved.example', 443), timeout=0.1)\n",
+                    encoding="utf-8",
+                )
+                network_result = _run_guarded_script(
+                    network_script, [], (), "tool_execution", "default",
+                    policy={"domains": [], "write_paths": [], "allow_subprocess": False},
+                )
+                network_blocked = (
+                    network_result.returncode == 77
+                    and "BLOCKED_BY_POLICY:" in network_result.stderr
+                )
+                CONSOLE.print(
+                    "[success]Unauthorized domain was blocked[/success]"
+                    if network_blocked else "[error]Unauthorized domain check failed[/error]"
+                )
+
+                env_script = workspace / "blocked_env.py"
+                env_script.write_text(
+                    "open('.env', encoding='utf-8').read()\n",
+                    encoding="utf-8",
+                )
+                env_result = _run_guarded_script(
+                    env_script, [], (), "tool_execution", "default",
+                    policy={"domains": [], "write_paths": [], "allow_subprocess": False},
+                )
+                env_blocked = (
+                    env_result.returncode == 77
+                    and "BLOCKED_BY_POLICY: reading .env is not allowed"
+                    in env_result.stderr
+                )
+                CONSOLE.print(
+                    "[success].env read was blocked[/success]"
+                    if env_blocked else "[error].env read check failed[/error]"
+                )
+
+                verification = verify_audit_ledger()
+                audit_ok = bool(
+                    verification["valid"]
+                    and len(verification["entries"]) == 6
+                    and all(
+                        entry.get("entry_hash")
+                        for entry in verification["entries"]
+                    )
+                )
+                receipt = verification["entries"][-1].get("entry_hash", "") \
+                    if verification["entries"] else ""
+                CONSOLE.print(f"SHA-256 receipt: {receipt or 'unavailable'}")
+                if audit_ok:
+                    CONSOLE.print(
+                        f"[success]Audit chain verified[/success] · "
+                        f"{len(verification['entries'])} total record(s)"
+                    )
+                else:
+                    CONSOLE.print(
+                        f"[error]Audit chain verification failed at line "
+                        f"{verification.get('line')}: {verification.get('error')} "
+                        f"({len(verification['entries'])} record(s))[/error]"
+                    )
+                if (
+                    spec_repaired and repair_executed and network_blocked
+                    and env_blocked and audit_ok
+                ):
+                    CONSOLE.print(
+                        "[success]Foundry-Code offline demo completed successfully."
+                        "[/success]"
+                    )
+                    return 0
+                CONSOLE.print("[error]Foundry-Code offline demo failed.[/error]")
         return 1
-    except AssistantError as error:
-        verification = verify_audit_ledger()
-        CONSOLE.print(f"SHA-256 receipt: {receipt or 'unavailable'}")
-        if verification["valid"]:
-            CONSOLE.print(
-                f"[success]Audit chain verified[/success] · "
-                f"{len(verification['entries'])} total record(s)"
-            )
-        else:
-            CONSOLE.print(
-                f"[error]Audit chain verification failed at line "
-                f"{verification['line']}: {verification['error']}[/error]"
-            )
+    except (AssistantError, OSError, shutil.Error) as error:
         CONSOLE.print(
-            f"[error]Governed demo failed: "
+            f"[error]Foundry-Code offline demo failed: "
             f"{redact_sensitive_output(str(error))}[/error]"
         )
         return 1
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Dolphin AI command-line workbench.")
+    parser = argparse.ArgumentParser(
+        description=f"Foundry-Code — {FOUNDRY_CODE_SUBTITLE}"
+    )
     parser.add_argument(
         "--demo", action="store_true",
-        help="run the governed security and audit demo without an LLM",
+        help="run the offline Foundry-Guard self-test without an LLM",
     )
     arguments = parser.parse_args(argv if argv is not None else [])
     if arguments.demo:
@@ -2575,13 +3032,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     CONSOLE.print(Panel(
-        f"Active model: [bold]{assistant.provider}:{assistant.model}[/bold]\n"
-        "Ask naturally, or use /code <prompt> to build a Python script.\n"
-        "Review the diff, then choose Run or Save.\n"
-        "Type /help to see commands and security controls.\n"
-        "Foundry-Guard applies Python-level network and write checks; "
-        "it is not an OS sandbox.",
-        title="Dolphin AI",
+        f"{FOUNDRY_CODE_SUBTITLE}\n\n"
+        f"Active model: [bold]{assistant.provider}:{assistant.model}[/bold]\n\n"
+        f"{FOUNDRY_CODE_GUIDANCE}",
+        title="Foundry-Code",
         border_style="cyan",
     ))
     while True:
@@ -2696,6 +3150,9 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if command == "/audit":
             _handle_audit_command()
+            continue
+        if command == "/demo":
+            run_governed_demo()
             continue
         if command == "/db":
             try:

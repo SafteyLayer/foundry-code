@@ -12,6 +12,26 @@ import main
 
 
 class RuntimeIsolationTests(unittest.TestCase):
+    def setUp(self):
+        self.audit_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.audit_directory.cleanup)
+        self.audit_patches = (
+            patch.object(
+                main, "AUDIT_LEDGER_PATH",
+                Path(self.audit_directory.name) / "audit_ledger.jsonl",
+            ),
+            patch.object(
+                main, "AUDIT_HEAD_PATH",
+                Path(self.audit_directory.name) / "audit_ledger.head",
+            ),
+        )
+        for audit_patch in self.audit_patches:
+            audit_patch.start()
+            self.addCleanup(audit_patch.stop)
+        confirm = patch.object(main.Confirm, "ask", return_value=False)
+        confirm.start()
+        self.addCleanup(confirm.stop)
+
     def test_diff_renders_unified_changes_and_line_counts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -303,6 +323,9 @@ class RuntimeIsolationTests(unittest.TestCase):
             "LC_ALL": "C.UTF-8",
             "HOME": "/home/test",
             "GEMINI_API_KEY": "secret-key-value",
+            "GROQ_API_KEY": "groq-key-value",
+            "OPENROUTER_API_KEY": "router-key-value",
+            "OPENAI_API_KEY": "openai-key-value",
             "UNRELATED_SETTING": "must-not-pass",
         }
         completed = subprocess.CompletedProcess(
@@ -451,7 +474,10 @@ class RuntimeIsolationTests(unittest.TestCase):
         ):
             main._handle_generated_code(Mock(), "original")
 
-        run.assert_called_once_with(main.configured_allowed_domains(""))
+        run.assert_called_once_with(
+            (), "default",
+            {"domains": [], "write_paths": [], "allow_subprocess": False},
+        )
         repair.assert_called_once()
         self.assertIn(
             "secrets isolated; output redacted",
@@ -531,9 +557,12 @@ class RuntimeIsolationTests(unittest.TestCase):
         ):
             main._handle_generated_code(assistant, "original")
 
-        run.assert_called_once_with(("api.coingecko.com",))
+        run.assert_called_once_with(
+            (), "default",
+            {"domains": [], "write_paths": [], "allow_subprocess": False},
+        )
         repair.assert_not_called()
-        self.assertIn("api.coingecko.com", prompt_ask.call_args.args[0])
+        self.assertIn("review the proposed passport", prompt_ask.call_args.args[0])
         self.assertTrue(any(
             isinstance(args[0], main.Panel)
             and args[0].title == "Foundry-Guard policy block"
@@ -565,7 +594,7 @@ class RuntimeIsolationTests(unittest.TestCase):
             request.call_args_list,
             [
                 call("gemini", "gemini-3.5-flash-lite"),
-                call("openrouter", "qwen/qwen-2.5-coder-32b-instruct:free"),
+                call("openrouter", "qwen/qwen3-coder:free"),
             ],
         )
         self.assertTrue(assistant._last_request_is_code)
@@ -579,10 +608,14 @@ class RuntimeIsolationTests(unittest.TestCase):
             main.classify_request("What is Python?"),
             (False, "What is Python?"),
         )
-        self.assertEqual(main.PROVIDER_ORDER, ("gemini", "openrouter"))
+        self.assertEqual(
+            main.PROVIDER_ORDER,
+            ("gemini", "groq", "openrouter", "openai", "ollama"),
+        )
         self.assertEqual(
             main.FREE_MODELS["openrouter"],
             (
+                "qwen/qwen3-coder:free",
                 "qwen/qwen-2.5-coder-32b-instruct:free",
                 "meta-llama/llama-3.3-70b-instruct:free",
             ),
@@ -762,6 +795,19 @@ class DatabaseCommandTests(unittest.TestCase):
 
 
 class ScriptSpecTests(unittest.TestCase):
+    def setUp(self):
+        self.audit_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.audit_directory.cleanup)
+        for name, filename in (
+            ("AUDIT_LEDGER_PATH", "audit_ledger.jsonl"),
+            ("AUDIT_HEAD_PATH", "audit_ledger.head"),
+        ):
+            patcher = patch.object(
+                main, name, Path(self.audit_directory.name) / filename
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_registration_normalization_duplicates_and_clear(self):
         with patch.object(main.CONSOLE, "print"):
             assistant = main.CodingAssistant()

@@ -264,6 +264,31 @@ class RuntimeGuard:
                 )
         return resolved
 
+    def _check_env_read_target(self, file: Any, dir_fd: int | None = None) -> None:
+        """Deny direct and symlinked reads of .env files."""
+        if isinstance(file, int):
+            try:
+                raw_path = os.readlink(f"/proc/self/fd/{file}")
+            except OSError:
+                return
+        else:
+            raw_path = os.fsdecode(os.fspath(file))
+            candidate = Path(raw_path)
+            if dir_fd is not None and not candidate.is_absolute():
+                try:
+                    candidate = Path(os.readlink(f"/proc/self/fd/{dir_fd}")) / candidate
+                except OSError:
+                    return
+            raw_path = str(candidate)
+        try:
+            resolved = Path(raw_path).resolve(strict=False)
+        except (OSError, RuntimeError):
+            resolved = Path(raw_path)
+        if Path(raw_path).name == ".env" or resolved.name == ".env":
+            raise PermissionError(
+                "BLOCKED_BY_POLICY: reading .env is not allowed"
+            )
+
     def _check_policy_mutation_target(
         self, file: Any, dir_fd: int | None = None
     ) -> None:
@@ -341,11 +366,15 @@ class RuntimeGuard:
         )
 
     def guarded_builtin_open(self, file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if "r" in mode or "+" in mode:
+            self._check_env_read_target(file)
         if any(flag in mode for flag in ("w", "a", "x", "+")):
             self._resolve_write_target(file)
         return _ORIGINAL_BUILTINS_OPEN(file, mode, *args, **kwargs)
 
     def guarded_io_open(self, file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if "r" in mode or "+" in mode:
+            self._check_env_read_target(file)
         if any(flag in mode for flag in ("w", "a", "x", "+")):
             self._resolve_write_target(file)
         return _ORIGINAL_IO_OPEN(file, mode, *args, **kwargs)
@@ -356,6 +385,8 @@ class RuntimeGuard:
         write_flags = (
             os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
         )
+        if flags & os.O_RDWR or not flags & write_flags:
+            self._check_env_read_target(path, dir_fd=dir_fd)
         if flags & write_flags:
             self._resolve_write_target(path, dir_fd=dir_fd)
         return _ORIGINAL_OS_OPEN(path, flags, mode, dir_fd=dir_fd)

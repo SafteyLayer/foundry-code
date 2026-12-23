@@ -11,25 +11,30 @@ from pathlib import Path
 
 SELECTION_TIMEOUT_SECONDS = 5
 PROJECT_ROOT = Path(__file__).resolve().parent
+SUBTITLE = (
+    "Zero-cost, capability-governed AI coding and quant terminal powered by "
+    "Foundry-Guard — cannot leak .env secrets or execute unverified code."
+)
 
 OPTIONS = {
-    "1": ("Dolphin AI", ["main.py"]),
+    "1": ("Foundry-Code", ["main.py"]),
     "2": ("Crypto pipeline (once)", ["run_pipeline.py", "--once"]),
     "3": ("Crypto pipeline (continuous)", ["run_pipeline.py"]),
     "4": ("Local repository security scan", ["repo_auditor.py", "--path", "."]),
-    "5": ("Governed security and audit demo", ["main.py", "--demo"]),
+    "5": ("Offline Foundry-Guard demo", ["main.py", "--demo"]),
 }
 
 
 def choose_option() -> str:
-    """Read one menu choice, defaulting to Dolphin AI after five seconds."""
-    print("Dolphin AI — choose what to run")
+    """Read one menu choice, defaulting to Foundry-Code after five seconds."""
+    print(f"Foundry-Code — {SUBTITLE}")
+    print("Choose what to run:")
     for key, (label, command) in OPTIONS.items():
         display_command = " ".join([sys.executable, *command])
         print(f"  {key}. {label}  ({display_command})")
     print(
         f"\nChoose 1–5 within {SELECTION_TIMEOUT_SECONDS} seconds "
-        "or Dolphin AI will start automatically: ",
+        "or Foundry-Code will start automatically: ",
         end="",
         flush=True,
     )
@@ -42,7 +47,7 @@ def choose_option() -> str:
         ready = []
 
     if not ready:
-        print("\nNo selection received; starting Dolphin AI.")
+        print("\nNo selection received; starting Foundry-Code.")
         return "1"
 
     selection = sys.stdin.readline().strip()
@@ -53,8 +58,9 @@ def choose_option() -> str:
     return selection
 
 
-def main() -> int:
-    selection = choose_option()
+def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    selection = "5" if "--demo" in arguments else choose_option()
     if not selection:
         return 2
 
