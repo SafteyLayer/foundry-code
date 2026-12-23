@@ -77,6 +77,8 @@ MAX_SPEC_REPAIRS = MAX_TRACEBACK_REPAIRS
 MIN_PLAN_STEPS = 2
 MAX_PLAN_STEPS = 4
 MAX_PLAN_STEP_CHARS = 500
+TOKEN_GUARD_MAX_FILE_LINES = 250
+TOKEN_GUARD_MAX_FUNCTION_LINES = 60
 MAX_CONTEXT_TURNS = 6
 MAX_CONTEXT_TOKENS = 6000
 MAX_HISTORY_CONTENT_CHARS = 1500
@@ -237,11 +239,75 @@ def extract_code(reply: str) -> str:
     return match.group(1).strip() + "\n"
 
 
+def source_line_count(source: str) -> int:
+    """Count source lines without treating a final newline as an extra line."""
+    return len(source.splitlines())
+
+
+def token_guard_warnings(source: str) -> list[str]:
+    """Return advisory modularity warnings for long Python source and functions."""
+    warnings: list[str] = []
+    file_lines = source_line_count(source)
+    if file_lines > TOKEN_GUARD_MAX_FILE_LINES:
+        warnings.append(
+            f"[Token Guard] file has {file_lines} lines "
+            f"(limit {TOKEN_GUARD_MAX_FILE_LINES}); consider splitting it."
+        )
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        # The guard is advisory. Syntax validation remains the responsibility of
+        # the existing deterministic spec checks.
+        return warnings
+
+    oversized_functions = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        end_lineno = getattr(node, "end_lineno", None)
+        if not isinstance(end_lineno, int) or end_lineno < node.lineno:
+            continue
+        function_lines = end_lineno - node.lineno + 1
+        if function_lines > TOKEN_GUARD_MAX_FUNCTION_LINES:
+            oversized_functions.append(
+                (node.lineno, node.name, function_lines)
+            )
+    for _, name, function_lines in sorted(oversized_functions):
+        warnings.append(
+            f"[Token Guard] function {name} has {function_lines} lines "
+            f"(limit {TOKEN_GUARD_MAX_FUNCTION_LINES}); consider extracting it."
+        )
+    return warnings
+
+
+def _show_token_guard_warnings(source: str) -> None:
+    for warning in token_guard_warnings(source):
+        CONSOLE.print(Text(warning, style="yellow"))
+
+
 def normalize_spec_rule(rule: str) -> str:
     """Validate and normalize a session-scoped script specification."""
     rule = rule.strip()
     if not rule:
         raise AssistantError("Usage: /spec <rule> or /spec clear")
+
+    if rule.lower().startswith("max_lines"):
+        match = re.fullmatch(r"max_lines:\s*([0-9]+)", rule, flags=re.I)
+        if not match:
+            raise AssistantError(
+                "A `max_lines:` rule needs a positive integer, "
+                "for example `max_lines:250`."
+            )
+        try:
+            limit = int(match.group(1))
+        except ValueError:
+            limit = 0
+        if limit <= 0:
+            raise AssistantError(
+                "A `max_lines:` rule needs a positive integer, "
+                "for example `max_lines:250`."
+            )
+        return f"max_lines:{limit}"
 
     for prefix in ("contains:", "not_contains:", "def:"):
         if rule.lower().startswith(prefix):
@@ -297,6 +363,25 @@ def validate_script_specs(code: str, rules: list[str]) -> list[str]:
             if name not in function_names:
                 violations.append(
                     f"{rule} — function `{name}` is not defined"
+                )
+        elif rule.lower().startswith("max_lines:"):
+            try:
+                limit = int(rule.split(":", 1)[1])
+            except ValueError:
+                violations.append(
+                    f"{rule} — max_lines must be a positive integer"
+                )
+                continue
+            if limit <= 0:
+                violations.append(
+                    f"{rule} — max_lines must be a positive integer"
+                )
+                continue
+            actual = source_line_count(code)
+            if actual > limit:
+                violations.append(
+                    f"max_lines:{limit} — file has {actual} lines "
+                    f"(limit {limit})"
                 )
     return violations
 
@@ -1953,6 +2038,7 @@ def _load_script(assistant: CodingAssistant, filename: str) -> None:
             f"{MAX_LOAD_CHARS:,}-character load limit. Nothing was loaded."
         )
 
+    _show_token_guard_warnings(source)
     try:
         SCRIPT_PATH.write_bytes(contents)
     except OSError as error:
@@ -1988,6 +2074,7 @@ def _save_working_script(
         raise AssistantError(
             f"{SCRIPT_PATH.name} is empty. Generate working code before saving it."
         )
+    _show_token_guard_warnings(contents.decode("utf-8", errors="replace"))
 
     target = _resolve_save_target(filename)
     if not target.parent.is_dir():
@@ -2159,19 +2246,25 @@ def _handle_diff_command(assistant: CodingAssistant, filename: str = "") -> None
         except OSError as error:
             raise AssistantError(f"Could not read the comparison target: {error}") from None
         label = os.path.relpath(target, WORKSPACE_DIR)
+        if target.suffix.lower() == ".py":
+            _show_token_guard_warnings(baseline)
     elif assistant.plan_baseline_snapshot is not None:
         baseline = assistant.plan_baseline_snapshot
         label = assistant.plan_baseline_target or "pre-plan script"
+        _show_token_guard_warnings(baseline)
     elif assistant.loaded_script_snapshot is not None:
         baseline = assistant.loaded_script_snapshot
         label = assistant.loaded_script_target or "loaded script"
+        _show_token_guard_warnings(baseline)
     elif assistant.previous_working_script_snapshot is not None:
         baseline = assistant.previous_working_script_snapshot
         label = "previous workspace script"
+        _show_token_guard_warnings(baseline)
     else:
         raise AssistantError(
             "No saved comparison snapshot is available. Use /diff <filename>."
         )
+    _show_token_guard_warnings(current)
     _show_unified_diff(baseline, current, label, SCRIPT_PATH.name)
 
 
@@ -2315,6 +2408,7 @@ def _ensure_spec_compliance(
         SCRIPT_PATH.name,
         hashlib.sha256(code.encode("utf-8")).hexdigest(),
     )
+    _show_token_guard_warnings(code)
     rules = getattr(assistant, "active_specs", [])
     if not isinstance(rules, list):
         rules = []
@@ -2349,6 +2443,7 @@ def _ensure_spec_compliance(
             SCRIPT_PATH.name,
             hashlib.sha256(code.encode("utf-8")).hexdigest(),
         )
+        _show_token_guard_warnings(code)
         violations = validate_script_specs(code, rules)
     return code
 
@@ -2412,6 +2507,7 @@ def _validate_plan_candidate(
     while True:
         digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
         _append_audit_entry("code_candidate", SCRIPT_PATH.name, digest)
+        _show_token_guard_warnings(code)
         violations = validate_script_specs(code, validation_rules)
         if not violations:
             return code
@@ -2813,7 +2909,7 @@ def _show_help() -> None:
         "[cyan]/undo [filename][/cyan] restores a .bak backup "
         "(defaults to the latest saved or loaded target) · "
         "[cyan]/spec <rule>[/cyan] adds a session rule "
-        "(contains:, not_contains:, def:, or plain text) · "
+        "(contains:, not_contains:, def:, max_lines:<N>, or plain text) · "
         "[cyan]/spec clear[/cyan] clears rules · "
         "[cyan]/specs[/cyan] lists active rules\n\n"
         "[bold cyan]Governance & Security[/bold cyan]\n"
@@ -2846,7 +2942,9 @@ def _show_help() -> None:
         f"with {BASELINE_DOMAINS_ENV} (comma-separated). These are "
         "Python-level checks, not an OS sandbox.\n"
         "Code requests are saved to workspace_script.py. Review code before "
-        "choosing Run."
+        "choosing Run. [Token Guard] warns when Python files exceed 250 lines "
+        "or functions exceed 60 lines; `/spec max_lines:<N>` enforces a "
+        "positive file-line ceiling before saving or Run."
     )
 
 

@@ -922,6 +922,7 @@ class ScriptSpecTests(unittest.TestCase):
 
         output = "\n".join(str(args[0]) for args, _ in console_print.call_args_list)
         self.assertIn("/spec <rule>", output)
+        self.assertIn("max_lines:<N>", output)
         self.assertIn("/specs", output)
         self.assertIn("Active script specifications", output)
         self.assertIn("def:main", output)

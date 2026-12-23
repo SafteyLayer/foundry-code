@@ -35,7 +35,8 @@ Startup selects the first available provider in that order. Ollama discovery use
 
 ## Security and execution
 
-- Generated code is syntax-checked and repaired against active specifications before it is offered for execution.
+- Generated code is syntax-checked and repaired against active specifications before it is offered for execution. `/spec max_lines:<N>` sets a positive file-line ceiling; an over-limit candidate enters the existing bounded repair loop and cannot be saved or offered to Run until it complies.
+- The advisory `[Token Guard]` warns when Python source exceeds 250 lines or an AST function exceeds 60 lines. It runs for generated candidates and Python sources inspected with `/load`, `/save`, and `/diff`; it never blocks those commands.
 - Before running generated code, Foundry-Code displays an AST-derived capability proposal. Saving it creates or updates the named `policies.json` entry. Declining uses the deny-by-default policy.
 - `/tool` asks to save a proposal when the script has no named passport. Existing named passports run without being replaced.
 - Foundry-Guard restricts network egress and writes to workspace paths according to the active passport. It blocks reads of `.env`.
@@ -53,7 +54,7 @@ Startup selects the first available provider in that order. Ollama discovery use
 | `/diff [file]` | Show a unified diff against the loaded snapshot or a workspace file. |
 | `/save <file>` | Save `workspace_script.py`; confirm overwrites and keep the previous bytes in `<file>.bak`. |
 | `/undo [file]` | Restore a `.bak` backup and record the rollback in the audit ledger. |
-| `/spec <rule>` | Add a requirement: `def:<name>`, `contains:<text>`, `not_contains:<text>`, or plain text. |
+| `/spec <rule>` | Add a requirement: `def:<name>`, `contains:<text>`, `not_contains:<text>`, `max_lines:<N>` (positive integer), or plain text. |
 | `/spec clear` | Remove all active specification rules. |
 | `/specs` | List active specification rules. |
 | `/policy` or `/policy list` | List configured capability passports. |

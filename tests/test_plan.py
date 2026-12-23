@@ -162,6 +162,22 @@ class BoundedPlanTests(unittest.TestCase):
         self.assertTrue(main.verify_audit_ledger()["valid"])
         self.assertEqual(self.assistant.respond.call_count, 5)
 
+    def test_plan_warns_for_each_generated_candidate(self):
+        oversized = "# plan candidate\n" * 251
+        self.assistant.respond = Mock(side_effect=[
+            self.completion('["First", "Second"]'),
+            self.completion(f"```python\n{oversized}```"),
+            self.completion(f"```python\n{oversized}```"),
+        ])
+        output = io.StringIO()
+        with (
+            patch.object(main, "CONSOLE", self.console(output)),
+            patch.object(main.Prompt, "ask", return_value="c"),
+        ):
+            main._handle_plan_command(self.assistant, "build an oversized sample")
+
+        self.assertEqual(output.getvalue().count("[Token Guard]"), 2)
+
     def test_malformed_decomposition_never_starts_code_generation(self):
         self.assistant.respond = Mock(
             return_value=self.completion('["one"]')
