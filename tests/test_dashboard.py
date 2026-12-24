@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -15,14 +16,67 @@ import dashboard
 import main
 
 
+class FakeAssistant:
+    instances = []
+
+    def __init__(self):
+        self.provider_configs = {
+            "gemini": {"default_model": "gemini-3.5-flash-lite"},
+        }
+        self.keys = {"gemini": "mock"}
+        self.provider = "gemini"
+        self.model = "gemini-3.5-flash-lite"
+        self.messages = []
+        self.active_specs = []
+        self.total_input_tokens = 0
+        self.total_output_tokens = 0
+        self.loaded_script_context = None
+        self.loaded_script_target = None
+        self.loaded_script_snapshot = None
+        self.previous_working_script_snapshot = None
+        self.plan_baseline_snapshot = None
+        self.plan_baseline_target = None
+        self.latest_script_target = None
+        self.responses = []
+        type(self).instances.append(self)
+
+    def ensure_configured(self):
+        return None
+
+    def respond(self, text, *, is_code):
+        self.messages.append({"role": "user", "content": text})
+        if self.responses:
+            completion = self.responses.pop(0)
+        else:
+            completion = main.Completion(
+                "Mock assistant response",
+                self.provider,
+                self.model,
+                3,
+                2,
+            )
+        self.total_input_tokens += completion.input_tokens or 0
+        self.total_output_tokens += completion.output_tokens or 0
+        self.messages.append({"role": "assistant", "content": completion.text})
+        return completion
+
+    select_model = main.CodingAssistant.select_model
+
+
 class DashboardRouteTests(unittest.TestCase):
     def setUp(self):
         self.temporary = self.enterContext(tempfile.TemporaryDirectory())
         root = Path(self.temporary)
+        dashboard.SESSION_STATES.clear()
+        FakeAssistant.instances.clear()
         self.policy_path = root / "policies.json"
         self.ledger_path = root / "audit_ledger.jsonl"
         self.head_path = root / "audit_ledger.head"
         self.db_path = root / "hl_funding.db"
+        self.script_path = root / "workspace_script.py"
+        self.script_path.write_text('print("workspace")\n', encoding="utf-8")
+        self.unrelated_path = root / "keep-me.txt"
+        self.unrelated_path.write_text("leave unchanged\n", encoding="utf-8")
         self.policy_path.write_text(json.dumps({
             "default": {"domains": [], "write_paths": [], "allow_subprocess": False},
             "example_tool.py": {
@@ -51,6 +105,9 @@ class DashboardRouteTests(unittest.TestCase):
             patch.object(dashboard, "DATABASE_PATH", self.db_path),
             patch.object(main, "AUDIT_LEDGER_PATH", self.ledger_path),
             patch.object(main, "AUDIT_HEAD_PATH", self.head_path),
+            patch.object(main, "WORKSPACE_DIR", str(root)),
+            patch.object(main, "SCRIPT_PATH", self.script_path),
+            patch.object(dashboard.main, "CodingAssistant", FakeAssistant),
         ]
         for patcher in self.patchers:
             patcher.start()
@@ -61,6 +118,8 @@ class DashboardRouteTests(unittest.TestCase):
         self.thread.start()
         self.addCleanup(self._close_server)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.cookie = ""
+        self.addCleanup(dashboard.SESSION_STATES.clear)
 
     def _close_server(self):
         self.server.shutdown()
@@ -91,16 +150,48 @@ class DashboardRouteTests(unittest.TestCase):
         self.head_path.write_text(f"{len(entries)} {previous}\n", encoding="ascii")
 
     def _request(self, path, method="GET", body=None, headers=None):
+        request_headers = {"Cookie": self.cookie} if self.cookie else {}
+        if method == "POST":
+            request_headers.update({
+                "Origin": self.url,
+                "Content-Type": "application/json",
+            })
+        request_headers.update(headers or {})
         request = Request(
-            self.url + path, data=body, method=method, headers=headers or {},
+            self.url + path, data=body, method=method, headers=request_headers,
         )
-        return urlopen(request, timeout=3)
+        try:
+            response = urlopen(request, timeout=3)
+        except HTTPError as error:
+            self._remember_cookie(error)
+            raise
+        self._remember_cookie(response)
+        return response
+
+    def _remember_cookie(self, response):
+        cookie = response.headers.get("Set-Cookie", "")
+        if cookie:
+            self.cookie = cookie.split(";", 1)[0]
+
+    def _json_request(self, path, payload, *, headers=None):
+        return self._request(
+            path,
+            method="POST",
+            body=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+        )
+
+    def _assistant(self):
+        session_id = self.cookie.split("=", 1)[1]
+        return dashboard.SESSION_STATES[session_id]["assistant"]
 
     def test_home_serves_self_contained_dashboard(self):
         response = self._request("/")
         self.assertEqual(response.status, 200)
         html = response.read().decode("utf-8")
-        self.assertIn("Run Live Security Demo", html)
+        self.assertIn("Interactive Studio", html)
+        self.assertIn("Run fixed security demo", html)
+        self.assertIn("working copy", html)
         self.assertIn("Tool capability matrix", html)
         self.assertIn("Audit stream", html)
         self.assertNotIn("https://", html)
@@ -147,7 +238,7 @@ class DashboardRouteTests(unittest.TestCase):
             ),
         ) as run:
             response = self._request(
-                "/api/demo", method="POST", body=b'{"command":"touch pwned"}',
+                "/api/demo", method="POST", body=b"{}",
                 headers={"Origin": self.url, "Content-Type": "application/json"},
             )
         result = json.loads(response.read())
@@ -198,6 +289,295 @@ class DashboardRouteTests(unittest.TestCase):
         status = dashboard.get_status()
         self.assertEqual(status["alerts"]["rows"], [])
         self.assertTrue(status["alerts"]["available"])
+
+    def test_chat_code_candidate_is_validated_and_returns_diff_and_usage(self):
+        self._request("/api/status").read()
+        assistant = self._assistant()
+        assistant.responses = [main.Completion(
+            "```python\ndef main():\n    return 3\n```",
+            "gemini", "gemini-3.5-flash-lite", 11, 7,
+        )]
+        response = self._json_request(
+            "/api/chat", {"message": "Write a small Python entry point", "mode": "code"}
+        )
+        result = json.loads(response.read())
+        self.assertEqual(response.status, 200)
+        self.assertIn("def main", result["code"])
+        self.assertIn("+", result["diff"])
+        self.assertEqual(result["added_lines"], 2)
+        self.assertEqual(result["turn_usage"], {"input_tokens": 11, "output_tokens": 7})
+        self.assertEqual(result["usage"]["total_tokens"], 18)
+        self.assertEqual(self.script_path.read_text(encoding="utf-8"), result["code"])
+        self.assertIn("code_candidate", [
+            entry["event"] for entry in main.verify_audit_ledger()["entries"]
+        ])
+
+    def test_chat_contract_repairs_candidate_before_it_becomes_working_code(self):
+        self._request("/api/status").read()
+        assistant = self._assistant()
+        assistant.active_specs = ["def:main"]
+        assistant.responses = [
+            main.Completion("```python\nprint('missing')\n```", "gemini", "mock", 2, 2),
+            main.Completion(
+                "```python\ndef main():\n    return 1\n```", "gemini", "mock", 4, 3
+            ),
+        ]
+        result = json.loads(self._json_request(
+            "/api/chat", {"message": "Make the requested code", "mode": "code"}
+        ).read())
+        self.assertIn("def main", result["code"])
+        self.assertEqual(len(assistant.responses), 0)
+        self.assertEqual(result["usage"]["total_tokens"], 11)
+
+    def test_chat_repair_limit_rejects_noncompliant_code(self):
+        self._request("/api/status").read()
+        assistant = self._assistant()
+        assistant.active_specs = ["def:main"]
+        assistant.responses = [
+            main.Completion("```python\nprint(1)\n```", "gemini", "mock", 1, 1)
+        ] + [
+            main.Completion("```python\nprint(2)\n```", "gemini", "mock", 1, 1)
+            for _ in range(main.MAX_SPEC_REPAIRS)
+        ]
+        with self.assertRaises(HTTPError) as caught:
+            self._json_request(
+                "/api/chat", {"message": "Generate invalid code", "mode": "code"}
+            )
+        self.assertEqual(caught.exception.code, 422)
+        self.assertIn("allowed repairs", json.loads(caught.exception.read())["error"])
+        self.assertEqual(self.script_path.read_text(encoding="utf-8"), 'print("workspace")\n')
+        events = [entry["event"] for entry in main.verify_audit_ledger()["entries"]]
+        self.assertGreaterEqual(events.count("failed_spec_validation"), main.MAX_SPEC_REPAIRS + 1)
+
+    def test_model_selection_and_session_spec_rules(self):
+        self._request("/api/status").read()
+        result = json.loads(self._json_request(
+            "/api/model", {"selection": "gemini"}
+        ).read())
+        self.assertEqual(result["studio"]["provider"], "gemini")
+        self.assertEqual(result["studio"]["model"], "gemini-3.5-flash-lite")
+        added = json.loads(self._json_request(
+            "/api/spec", {"action": "add", "rule": "max_lines:25"}
+        ).read())
+        self.assertEqual(added["studio"]["specs"], ["max_lines:25"])
+        removed = json.loads(self._json_request(
+            "/api/spec", {"action": "remove", "rule": "max_lines:25"}
+        ).read())
+        self.assertEqual(removed["studio"]["specs"], [])
+        with self.assertRaises(HTTPError) as caught:
+            self._json_request("/api/model", {"selection": "openrouter:paid-model"})
+        self.assertEqual(caught.exception.code, 400)
+
+    def test_session_cookie_keeps_assistant_state_isolated(self):
+        first = json.loads(self._request("/api/status").read())
+        self._json_request("/api/spec", {"action": "add", "rule": "contains:alpha"}).read()
+        first_cookie = self.cookie
+        second_request = Request(self.url + "/api/status")
+        second_response = urlopen(second_request, timeout=3)
+        second = json.loads(second_response.read())
+        self.assertTrue(second_response.headers.get("Set-Cookie"))
+        self.assertEqual(second["studio"]["specs"], [])
+        self.assertEqual(self._assistant().active_specs, ["contains:alpha"])
+        self.assertEqual(first["studio"]["specs"], [])
+        self.assertNotEqual(first_cookie, second_response.headers["Set-Cookie"].split(";", 1)[0])
+
+    def test_unregistered_run_requires_review_then_records_receipt_and_audit(self):
+        self._request("/api/status").read()
+        with patch.object(
+            dashboard.subprocess, "run",
+            return_value=subprocess.CompletedProcess(
+                ["guard"], 0, "ran safely\n", "",
+            ),
+        ) as run:
+            review = json.loads(self._json_request("/api/run", {}).read())
+            self.assertTrue(review["approval_required"])
+            self.assertEqual(review["passport"], {
+                "domains": [], "write_paths": [], "allow_subprocess": False,
+            })
+            run.assert_not_called()
+            result = json.loads(self._json_request(
+                "/api/run", {
+                    "approve_passport": True,
+                    "script_sha256": review["script_sha256"],
+                }
+            ).read())
+        digest = hashlib.sha256(self.script_path.read_bytes()).hexdigest()
+        self.assertEqual(result["receipt"], digest)
+        self.assertEqual(result["returncode"], 0)
+        self.assertEqual(result["output"], "ran safely\n")
+        self.assertIn("workspace_script.py", main._load_tool_policies())
+        self.assertEqual(run.call_args.kwargs["cwd"], self.temporary)
+        self.assertEqual(
+            [entry["event"] for entry in main.verify_audit_ledger()["entries"]].count("tool_execution"),
+            3,
+        )
+
+    def test_unregistered_run_can_use_deny_by_default_after_review(self):
+        self._request("/api/status").read()
+        review = json.loads(self._json_request("/api/run", {}).read())
+        with patch.object(
+            main, "_run_guarded_script",
+            return_value=subprocess.CompletedProcess(["guard"], 77, "", "blocked"),
+        ) as run:
+            result = json.loads(self._json_request(
+                "/api/run", {
+                    "approve_passport": False,
+                    "script_sha256": review["script_sha256"],
+                }
+            ).read())
+        self.assertEqual(result["policy_profile"], "default")
+        self.assertEqual(result["returncode"], 77)
+        self.assertEqual(run.call_args.args[3], "tool_execution")
+        self.assertEqual(run.call_args.args[4], "default")
+
+    def test_passport_approval_is_invalidated_when_working_code_changes(self):
+        self._request("/api/status").read()
+        review = json.loads(self._json_request("/api/run", {}).read())
+        self.script_path.write_text("print('changed after review')\n", encoding="utf-8")
+        with patch.object(main, "_run_guarded_script") as run:
+            with self.assertRaises(HTTPError) as caught:
+                self._json_request("/api/run", {
+                    "approve_passport": True,
+                    "script_sha256": review["script_sha256"],
+                })
+        self.assertEqual(caught.exception.code, 409)
+        response = json.loads(caught.exception.read())
+        self.assertTrue(response["approval_required"])
+        run.assert_not_called()
+        self.assertNotIn("workspace_script.py", main._load_tool_policies())
+
+    def test_run_rejects_commands_and_invalid_passport_approval(self):
+        self._request("/api/status").read()
+        with self.assertRaises(HTTPError) as command_error:
+            self._json_request("/api/run", {"command": "python arbitrary.py"})
+        self.assertEqual(command_error.exception.code, 400)
+        with self.assertRaises(HTTPError) as approval_error:
+            self._json_request("/api/run", {"approve_passport": "yes"})
+        self.assertEqual(approval_error.exception.code, 400)
+
+    def test_save_requires_overwrite_approval_and_creates_backup(self):
+        self._request("/api/status").read()
+        target = Path(self.temporary) / "output.py"
+        target.write_text("old version\n", encoding="utf-8")
+        preview = json.loads(self._json_request(
+            "/api/save", {"filename": "output.py"}
+        ).read())
+        self.assertTrue(preview["overwrite_required"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "old version\n")
+        with self.assertRaises(HTTPError) as caught:
+            self._json_request(
+                "/api/save", {
+                    "filename": "output.py", "approve_overwrite": True,
+                    "expected_sha256": "0" * 64,
+                }
+            )
+        self.assertEqual(caught.exception.code, 409)
+        stale = json.loads(caught.exception.read())
+        self.assertIn("changed after review", stale["error"])
+        saved = json.loads(self._json_request(
+            "/api/save", {
+                "filename": "output.py", "approve_overwrite": True,
+                "expected_sha256": preview["current_sha256"],
+            }
+        ).read())
+        self.assertTrue(saved["saved"])
+        self.assertEqual(Path(str(target) + ".bak").read_text(encoding="utf-8"), "old version\n")
+        self.assertEqual(target.read_text(encoding="utf-8"), self.script_path.read_text(encoding="utf-8"))
+        self.assertEqual(self.unrelated_path.read_text(encoding="utf-8"), "leave unchanged\n")
+        self.assertIn("confirmed_save_overwrite", [
+            entry["event"] for entry in main.verify_audit_ledger()["entries"]
+        ])
+
+    def test_save_creates_new_workspace_file_and_rejects_escape(self):
+        self._request("/api/status").read()
+        result = json.loads(self._json_request(
+            "/api/save", {"filename": "new-result"}
+        ).read())
+        self.assertTrue(result["saved"])
+        self.assertEqual(result["filename"], "new-result.py")
+        self.assertTrue((Path(self.temporary) / "new-result.py").is_file())
+        with self.assertRaises(HTTPError) as caught:
+            self._json_request("/api/save", {"filename": "../outside.py"})
+        self.assertEqual(caught.exception.code, 400)
+        self.assertEqual(self.unrelated_path.read_text(encoding="utf-8"), "leave unchanged\n")
+
+    def test_undo_restores_backup_and_refreshes_audit_state(self):
+        self._request("/api/status").read()
+        target = Path(self.temporary) / "saved-output.py"
+        target.write_text("before save\n", encoding="utf-8")
+        preview = json.loads(self._json_request(
+            "/api/save", {"filename": "saved-output.py"}
+        ).read())
+        self.assertTrue(preview["overwrite_required"])
+        preview = json.loads(self._json_request(
+            "/api/save", {
+                "filename": "saved-output.py", "approve_overwrite": True,
+                "expected_sha256": preview["current_sha256"],
+            }
+        ).read())
+        self.assertTrue(preview["saved"])
+        undone = json.loads(self._json_request(
+            "/api/undo", {"filename": "saved-output.py"}
+        ).read())
+        self.assertTrue(undone["restored"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "before save\n")
+        self.assertIn("rollback_restore", [
+            entry["event"] for entry in main.verify_audit_ledger()["entries"]
+        ])
+        status = json.loads(self._request("/api/status").read())
+        self.assertTrue(status["audit"]["valid"])
+
+    def test_api_requires_same_origin_and_rejects_unsupported_hosts(self):
+        self._request("/api/status").read()
+        with self.assertRaises(HTTPError) as caught:
+            self._json_request("/api/spec", {"action": "clear"}, headers={
+                "Origin": "http://evil.example",
+            })
+        self.assertEqual(caught.exception.code, 403)
+        local = SimpleNamespace(headers={
+            "Origin": "http://localhost:5000",
+            "Host": "localhost:5000",
+        })
+        preview = SimpleNamespace(headers={
+            "Origin": "https://foundry-user.replit.dev",
+            "Host": "foundry-user.replit.dev",
+        })
+        self.assertTrue(dashboard._same_origin(local))
+        self.assertTrue(dashboard._same_origin(preview))
+        self.assertFalse(dashboard._same_origin(SimpleNamespace(headers={
+            "Origin": "https://foundry-user.replit.dev",
+            "Host": "attacker.example",
+        })))
+
+    def test_demo_rejects_arbitrary_command_fields(self):
+        with self.assertRaises(HTTPError) as caught:
+            self._json_request("/api/demo", {"command": "touch pwned"})
+        self.assertEqual(caught.exception.code, 400)
+
+    def test_api_body_size_and_content_type_are_bounded(self):
+        with self.assertRaises(HTTPError) as too_large:
+            self._request(
+                "/api/demo", method="POST",
+                body=b" " * (dashboard.MAX_API_BODY_BYTES + 1),
+            )
+        self.assertEqual(too_large.exception.code, 413)
+        with self.assertRaises(HTTPError) as wrong_type:
+            self._request(
+                "/api/demo", method="POST", body=b"{}",
+                headers={"Content-Type": "text/plain"},
+            )
+        self.assertEqual(wrong_type.exception.code, 400)
+
+    def test_dashboard_cli_uses_loopback_port_5000_and_accepts_overrides(self):
+        with patch.object(dashboard, "ThreadingHTTPServer") as server_type:
+            self.assertEqual(dashboard.main_cli([]), 0)
+            self.assertEqual(server_type.call_args.args[0], ("127.0.0.1", 5000))
+        with patch.object(dashboard, "ThreadingHTTPServer") as server_type:
+            self.assertEqual(
+                dashboard.main_cli(["--host", "0.0.0.0", "--port", "6123"]),
+                0,
+            )
+            self.assertEqual(server_type.call_args.args[0], ("0.0.0.0", 6123))
 
 
 if __name__ == "__main__":
