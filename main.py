@@ -26,8 +26,10 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from rich import box
 from rich.console import Console
-from rich.panel import Panel
+from rich.live import Live
+from rich.panel import Panel as RichPanel
 from rich.prompt import Confirm, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
@@ -41,6 +43,24 @@ CONSOLE = Console(theme=Theme({
     "warning": "yellow",
     "error": "bold red",
 }))
+
+
+class Panel(RichPanel):
+    """Use one restrained panel style throughout the terminal interface."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("box", box.ROUNDED)
+        kwargs.setdefault("padding", (0, 1))
+        kwargs.setdefault("border_style", "dim cyan")
+        if kwargs.get("border_style") == "cyan":
+            kwargs["border_style"] = "dim cyan"
+        elif kwargs.get("border_style") == "error":
+            kwargs["border_style"] = "dim red"
+        elif kwargs.get("border_style") == "green":
+            kwargs["border_style"] = "dim green"
+        elif kwargs.get("border_style") == "warning":
+            kwargs["border_style"] = "dim yellow"
+        super().__init__(*args, **kwargs)
 
 SYSTEM_PROMPT = (
     "You are a helpful coding assistant. Answer general questions, brainstorming, "
@@ -226,6 +246,59 @@ class Completion:
     model: str
     input_tokens: int | None
     output_tokens: int | None
+
+
+def format_guard_badge(policy_profile: str | None) -> Text:
+    """Format the concise status shown before guarded script execution."""
+    profile = policy_profile or "baseline"
+    badge = Text("Foundry-Guard", style="bold green")
+    badge.append(" · profile: ", style="dim")
+    badge.append(profile, style="cyan")
+    return badge
+
+
+def format_live_ribbon(
+    model: str, policy_count: int, audit_valid: bool
+) -> Text:
+    """Format model, policy, audit, and cost in a single status line."""
+    ribbon = Text("model ", style="dim")
+    ribbon.append(model or "unavailable", style="cyan")
+    ribbon.append("  ·  policies ", style="dim")
+    ribbon.append(str(policy_count), style="white")
+    ribbon.append("  ·  audit ", style="dim")
+    ribbon.append(
+        "verified" if audit_valid else "INVALID",
+        style="green" if audit_valid else "bold red",
+    )
+    ribbon.append("  ·  cost $0.00", style="dim")
+    return ribbon
+
+
+def format_usage_line(
+    input_tokens: int | None,
+    output_tokens: int | None,
+    total_input_tokens: int,
+    total_output_tokens: int,
+) -> Text:
+    """Format current and session token counts in one compact dim line."""
+    input_label = str(input_tokens) if input_tokens is not None else "n/a"
+    output_label = str(output_tokens) if output_tokens is not None else "n/a"
+    return Text(
+        f"Tokens {input_label} in · {output_label} out  |  "
+        f"session {total_input_tokens} in / {total_output_tokens} out",
+        style="dim",
+    )
+
+
+def _live_status_ribbon(assistant: CodingAssistant) -> Text:
+    """Build the ribbon from validated policies and the verified audit chain."""
+    policies = _load_tool_policies()
+    audit = verify_audit_ledger()
+    return format_live_ribbon(
+        f"{assistant.provider}:{assistant.model}",
+        len(policies),
+        bool(audit["valid"]),
+    )
 
 
 def extract_code(reply: str) -> str:
@@ -1050,9 +1123,9 @@ class CodingAssistant:
             try:
                 self._prune_history()
                 with CONSOLE.status(
-                    f"Contacting {provider} ({model})…",
+                    f"Requesting response · {provider}:{model}",
                     spinner="dots",
-                    spinner_style="cyan",
+                    spinner_style="dim cyan",
                 ):
                     completion = self._request(provider, model)
                 if provider != self.provider:
@@ -1076,22 +1149,13 @@ class CodingAssistant:
         if completion.output_tokens is not None:
             self.total_output_tokens += completion.output_tokens
 
-        input_label = (
-            str(completion.input_tokens)
-            if completion.input_tokens is not None else "not reported"
-        )
-        output_label = (
-            str(completion.output_tokens)
-            if completion.output_tokens is not None else "not reported"
-        )
         CONSOLE.print(
-            f"[info]Tokens this call:[/info] input {input_label} · "
-            f"output {output_label} · [info]session:[/info] "
-            f"{self.total_input_tokens} in / {self.total_output_tokens} out"
-        )
-        CONSOLE.print(
-            "[success]Cost this call: $0.00 (Free Tier) · "
-            "estimated session cost: $0.00 (Free Tier)[/success]"
+            format_usage_line(
+                completion.input_tokens,
+                completion.output_tokens,
+                self.total_input_tokens,
+                self.total_output_tokens,
+            )
         )
 
     def respond(self, text: str, *, is_code: bool) -> Completion:
@@ -2399,6 +2463,16 @@ def _request_spec_fix(
     return extract_code(completion.text)
 
 
+def _verify_script_contract(code: str, rules: list[str]) -> list[str]:
+    """Run deterministic specification checks with a quiet progress indicator."""
+    with CONSOLE.status(
+        "Verifying script contract…",
+        spinner="dots",
+        spinner_style="dim cyan",
+    ):
+        return validate_script_specs(code, rules)
+
+
 def _ensure_spec_compliance(
     assistant: CodingAssistant, code: str
 ) -> str | None:
@@ -2412,7 +2486,7 @@ def _ensure_spec_compliance(
     rules = getattr(assistant, "active_specs", [])
     if not isinstance(rules, list):
         rules = []
-    violations = validate_script_specs(code, rules)
+    violations = _verify_script_contract(code, rules)
     repair_attempts = 0
     while violations:
         _append_audit_entry(
@@ -2444,7 +2518,7 @@ def _ensure_spec_compliance(
             hashlib.sha256(code.encode("utf-8")).hexdigest(),
         )
         _show_token_guard_warnings(code)
-        violations = validate_script_specs(code, rules)
+        violations = _verify_script_contract(code, rules)
     return code
 
 
@@ -2508,7 +2582,7 @@ def _validate_plan_candidate(
         digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
         _append_audit_entry("code_candidate", SCRIPT_PATH.name, digest)
         _show_token_guard_warnings(code)
-        violations = validate_script_specs(code, validation_rules)
+        violations = _verify_script_contract(code, validation_rules)
         if not violations:
             return code
 
@@ -2617,12 +2691,11 @@ def _run_guarded_script(
     script_name = _audit_display_name(script_path)
     script_hash = _script_sha256(script_path)
     CONSOLE.print(
-        "[warning]This runs generated code on this workspace with your account's "
-        "permissions. Subprocess secret isolation and output redaction are active: "
-        "the subprocess receives only PATH, PYTHONPATH, LANG, LC_ALL, and HOME when "
-        "available. Foundry-Guard checks Python socket calls and file writes; it is "
-        "not an operating-system sandbox. Captured output is redacted before display "
-        "or repair.[/warning]"
+        format_guard_badge(policy_profile)
+    )
+    CONSOLE.print(
+        "[dim]Subprocess secret isolation (PATH, PYTHONPATH, LANG, LC_ALL, HOME) "
+        "· output redacted · Python checks only; no OS sandbox.[/dim]"
     )
     try:
         child_environment = {
@@ -2641,17 +2714,22 @@ def _run_guarded_script(
                 child_environment[POLICY_WRITE_PATHS_ENV] = json.dumps(
                     policy["write_paths"]
                 )
-        result = subprocess.run(
-            [
-                sys.executable, str(RUNNER_PATH), str(script_path), *arguments,
-            ],
-            cwd=WORKSPACE_DIR,
-            text=True,
-            capture_output=True,
-            timeout=SCRIPT_TIMEOUT_SECONDS,
-            check=False,
-            env=child_environment,
-        )
+        with CONSOLE.status(
+            "Running guarded script…",
+            spinner="dots",
+            spinner_style="dim cyan",
+        ):
+            result = subprocess.run(
+                [
+                    sys.executable, str(RUNNER_PATH), str(script_path), *arguments,
+                ],
+                cwd=WORKSPACE_DIR,
+                text=True,
+                capture_output=True,
+                timeout=SCRIPT_TIMEOUT_SECONDS,
+                check=False,
+                env=child_environment,
+            )
         _append_audit_entry(
             event, script_name, script_hash, result.returncode, policy_profile
         )
@@ -2939,8 +3017,11 @@ def _show_help() -> None:
         "endpoint, and reachable local Ollama. Use `/model` to inspect options.\n"
         "Foundry-Guard permits domains named in the code prompt plus "
         "api.hyperliquid.xyz and api.coingecko.com. Add baseline domains "
-        f"with {BASELINE_DOMAINS_ENV} (comma-separated). These are "
-        "Python-level checks, not an OS sandbox.\n"
+        f"with {BASELINE_DOMAINS_ENV} (comma-separated). Guarded subprocesses "
+        "receive only PATH, PYTHONPATH, LANG, LC_ALL, and HOME when available; "
+        "API keys and unrelated environment variables are not passed. Captured "
+        "output is redacted before display or repair. Foundry-Guard checks Python "
+        "socket calls and file writes; it is not an operating-system sandbox.\n"
         "Code requests are saved to workspace_script.py. Review code before "
         "choosing Run. [Token Guard] warns when Python files exceed 250 lines "
         "or functions exceed 60 lines; `/spec max_lines:<N>` enforces a "
@@ -3130,20 +3211,27 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     CONSOLE.print(Panel(
-        f"{FOUNDRY_CODE_SUBTITLE}\n\n"
-        f"Active model: [bold]{assistant.provider}:{assistant.model}[/bold]\n\n"
+        f"{FOUNDRY_CODE_SUBTITLE}\n"
+        f"Active model: [bold]{assistant.provider}:{assistant.model}[/bold]\n"
         f"{FOUNDRY_CODE_GUIDANCE}",
         title="Foundry-Code",
         border_style="cyan",
     ))
     while True:
         try:
-            user_text = Prompt.ask("[bold cyan]You[/bold cyan]").strip()
+            with Live(
+                get_renderable=lambda: _live_status_ribbon(assistant),
+                console=CONSOLE,
+                refresh_per_second=1,
+                transient=True,
+            ):
+                user_text = Prompt.ask("[bold cyan]You[/bold cyan]").strip()
         except (EOFError, KeyboardInterrupt):
             CONSOLE.print("\n[info]Goodbye.[/info]")
             return 0
         if not user_text:
             continue
+        CONSOLE.print("")
         parts = user_text.split(maxsplit=1)
         command = parts[0].lower()
         argument = parts[1] if len(parts) > 1 else ""
@@ -3292,6 +3380,16 @@ def main(argv: list[str] | None = None) -> int:
         except (EOFError, KeyboardInterrupt):
             CONSOLE.print("\n[info]Goodbye.[/info]")
             return 0
+
+
+def cli_main() -> int:
+    """Console-script entry point that forwards command-line arguments."""
+    return main(sys.argv[1:])
+
+
+def demo_main() -> int:
+    """Run the offline demo through its dedicated console command."""
+    return run_governed_demo()
 
 
 if __name__ == "__main__":

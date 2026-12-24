@@ -1,9 +1,15 @@
 [project]
-name = "python-template"
+name = "foundry-code"
 version = "0.1.0"
 description = "API-backed terminal coding assistant"
-authors = ["Your Name <you@example.com>"]
 requires-python = ">=3.11"
 dependencies = [
     "rich>=13.7,<15",
 ]
+
+[project.scripts]
+foundry = "main:cli_main"
+foundry-demo = "main:demo_main"
+
+[tool.setuptools]
+py-modules = ["main", "guard_runner", "start"]
