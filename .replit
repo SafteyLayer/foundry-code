@@ -11,7 +11,7 @@ run = ["python", "main.py"]
 expertMode = true
 
 [workflows]
-runButton = "Foundry-Code Studio"
+runButton = "Project"
 
 [[workflows.workflow]]
 name = "Project"
@@ -21,6 +21,10 @@ author = "agent"
 [[workflows.workflow.tasks]]
 task = "workflow.run"
 args = "Interactive Launcher"
+
+[[workflows.workflow.tasks]]
+task = "workflow.run"
+args = "Foundry-Code Studio"
 
 [[workflows.workflow]]
 name = "Interactive Launcher"
@@ -40,10 +44,10 @@ localPort = 5000
 name = "Foundry-Code Studio"
 author = "agent"
 
+[workflows.workflow.metadata]
+outputType = "webview"
+
 [[workflows.workflow.tasks]]
 task = "shell.exec"
 args = "python3 dashboard.py --host 0.0.0.0 --port 5000"
 waitForPort = 5000
-
-[workflows.workflow.metadata]
-outputType = "webview"
