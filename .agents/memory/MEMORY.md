@@ -1,1 +1,2 @@
 - [Validated Replit run configuration](replit-run-config.md) — replace `.replit` only through Replit's validation flow, not direct file edits.
+- [Preview port mapping](preview-port-mapping.md) — 502 with a healthy server: the port needs externalPort = 80
