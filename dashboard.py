@@ -513,13 +513,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 def main_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the local Foundry-Guard dashboard.")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address")
     parser.add_argument("--port", type=int, default=8787, help="HTTP port (default: 8787)")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), DashboardHandler)
+    server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
     server.daemon_threads = True
-    print(f"Foundry-Guard dashboard: http://127.0.0.1:{args.port}")
+    print(f"Foundry-Guard dashboard: http://{args.host}:{args.port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

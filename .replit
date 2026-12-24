@@ -32,3 +32,6 @@ args = "python start.py"
 
 [workflows.workflow.metadata]
 outputType = "console"
+
+[[ports]]
+localPort = 5000
