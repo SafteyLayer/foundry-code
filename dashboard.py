@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 from http.cookies import SimpleCookie
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -1123,6 +1125,44 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return
 
 
+class DualStackThreadingHTTPServer(ThreadingHTTPServer):
+    """IPv6 listener that also accepts IPv4-mapped connections."""
+
+    address_family = socket.AF_INET6
+
+    def server_bind(self) -> None:
+        try:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            super().server_bind()
+        except OSError:
+            self.socket.close()
+            raise
+
+
+IPV6_UNAVAILABLE_ERRNOS = {
+    errno.EAFNOSUPPORT,
+    errno.EPROTONOSUPPORT,
+    errno.ENOPROTOOPT,
+    errno.EINVAL,
+}
+
+
+def _create_http_server(host: str, port: int) -> ThreadingHTTPServer:
+    if host in {"0.0.0.0", "::"}:
+        try:
+            return DualStackThreadingHTTPServer(("::", port), DashboardHandler)
+        except OSError as error:
+            if error.errno not in IPV6_UNAVAILABLE_ERRNOS:
+                raise
+            fallback_host = "0.0.0.0"
+            print(
+                "[warning]IPv6 is unavailable; Foundry-Code Studio is "
+                "falling back to IPv4.[/warning]"
+            )
+            return ThreadingHTTPServer((fallback_host, port), DashboardHandler)
+    return ThreadingHTTPServer((host, port), DashboardHandler)
+
+
 def main_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the local Foundry-Code interactive studio.")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address")
@@ -1130,9 +1170,11 @@ def main_cli(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
-    server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
+    server = _create_http_server(args.host, args.port)
     server.daemon_threads = True
-    print(f"Foundry-Code Interactive Studio: http://{args.host}:{args.port}")
+    bound_host = server.server_address[0]
+    display_host = f"[{bound_host}]" if ":" in bound_host else bound_host
+    print(f"Foundry-Code Interactive Studio: http://{display_host}:{args.port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

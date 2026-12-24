@@ -1,7 +1,9 @@
 import hashlib
+import errno
 import json
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -570,14 +572,66 @@ class DashboardRouteTests(unittest.TestCase):
 
     def test_dashboard_cli_uses_loopback_port_5000_and_accepts_overrides(self):
         with patch.object(dashboard, "ThreadingHTTPServer") as server_type:
+            server_type.return_value.server_address = ("127.0.0.1", 5000)
             self.assertEqual(dashboard.main_cli([]), 0)
             self.assertEqual(server_type.call_args.args[0], ("127.0.0.1", 5000))
-        with patch.object(dashboard, "ThreadingHTTPServer") as server_type:
+        with patch.object(dashboard, "DualStackThreadingHTTPServer") as server_type:
+            server_type.return_value.server_address = ("::", 6123, 0, 0)
             self.assertEqual(
                 dashboard.main_cli(["--host", "0.0.0.0", "--port", "6123"]),
                 0,
             )
-            self.assertEqual(server_type.call_args.args[0], ("0.0.0.0", 6123))
+            self.assertEqual(server_type.call_args.args[0], ("::", 6123))
+        with patch.object(dashboard, "DualStackThreadingHTTPServer") as server_type:
+            server_type.return_value.server_address = ("::", 6124, 0, 0)
+            self.assertEqual(
+                dashboard.main_cli(["--host", "::", "--port", "6124"]),
+                0,
+            )
+            self.assertEqual(server_type.call_args.args[0], ("::", 6124))
+
+    def test_ipv6_unavailable_falls_back_to_ipv4_server(self):
+        with (
+            patch.object(
+                dashboard,
+                "DualStackThreadingHTTPServer",
+                side_effect=OSError(errno.EAFNOSUPPORT, "IPv6 unavailable"),
+            ) as dual_stack,
+            patch.object(dashboard, "ThreadingHTTPServer") as ipv4,
+        ):
+            server = dashboard._create_http_server("0.0.0.0", 5000)
+
+        dual_stack.assert_called_once_with(("::", 5000), dashboard.DashboardHandler)
+        ipv4.assert_called_once_with(("0.0.0.0", 5000), dashboard.DashboardHandler)
+        self.assertIs(server, ipv4.return_value)
+
+    def test_dual_stack_server_accepts_ipv4_and_ipv6_connections(self):
+        try:
+            server = dashboard.DualStackThreadingHTTPServer(
+                ("::", 0), dashboard.DashboardHandler
+            )
+        except OSError as error:
+            if error.errno in dashboard.IPV6_UNAVAILABLE_ERRNOS:
+                self.skipTest("This environment does not provide IPv6 sockets.")
+            raise
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        port = server.server_address[1]
+        try:
+            self.assertEqual(server.address_family, socket.AF_INET6)
+            self.assertEqual(
+                server.socket.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY),
+                0,
+            )
+            for host in ("127.0.0.1", "::1"):
+                with self.subTest(host=host):
+                    connection = socket.create_connection((host, port), timeout=2)
+                    connection.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 if __name__ == "__main__":

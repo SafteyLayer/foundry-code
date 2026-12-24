@@ -37,9 +37,6 @@ args = "python start.py"
 [workflows.workflow.metadata]
 outputType = "console"
 
-[[ports]]
-localPort = 5000
-
 [[workflows.workflow]]
 name = "Foundry-Code Studio"
 author = "agent"
@@ -51,3 +48,6 @@ outputType = "webview"
 task = "shell.exec"
 args = "python3 dashboard.py --host 0.0.0.0 --port 5000"
 waitForPort = 5000
+
+[[ports]]
+localPort = 5000
