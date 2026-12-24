@@ -3219,13 +3219,8 @@ def main(argv: list[str] | None = None) -> int:
     ))
     while True:
         try:
-            with Live(
-                get_renderable=lambda: _live_status_ribbon(assistant),
-                console=CONSOLE,
-                refresh_per_second=1,
-                transient=True,
-            ):
-                user_text = Prompt.ask("[bold cyan]You[/bold cyan]").strip()
+            CONSOLE.print(_live_status_ribbon(assistant))
+            user_text = Prompt.ask("[bold cyan]You[/bold cyan]").strip()
         except (EOFError, KeyboardInterrupt):
             CONSOLE.print("\n[info]Goodbye.[/info]")
             return 0

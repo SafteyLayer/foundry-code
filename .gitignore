@@ -16,3 +16,4 @@ audit_report.md
 workspace_script.py
 .env
 .env.*
+audit_ledger.head
