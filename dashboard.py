@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+from contextlib import nullcontext
 import errno
 import hashlib
 from http.cookies import SimpleCookie
@@ -18,6 +20,7 @@ import socket
 import sqlite3
 import subprocess
 import threading
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -37,6 +40,70 @@ SESSION_COOKIE = "foundry_studio"
 SESSION_STATES: dict[str, dict[str, Any]] = {}
 SESSION_LOCK = threading.RLock()
 
+# Public demo mode: set by --public-demo or FOUNDRY_PUBLIC_DEMO=1.
+PUBLIC_DEMO = os.environ.get("FOUNDRY_PUBLIC_DEMO") == "1"
+# Visitor code execution stays off in public mode unless explicitly enabled:
+# Foundry-Guard is a Python-level check, not an operating-system sandbox.
+PUBLIC_RUN = os.environ.get("FOUNDRY_PUBLIC_RUN") == "1"
+MAX_PUBLIC_SESSIONS = 500
+AUDIT_LOCK = threading.RLock()
+RATE_WINDOW_SECONDS = 3600
+RATE_LIMITS = {"chat": 10, "execute": 30}
+RATE_BUCKETS = {"/api/chat": "chat", "/api/run": "execute", "/api/demo": "execute"}
+RATE_MESSAGES = {
+    "chat": (
+        "You have used this hour's chat quota (10 messages). Click Run Security "
+        "Demo to see Foundry-Guard in action. It is free and uses no chat quota."
+    ),
+    "execute": "Hourly run limit reached. Please try again later.",
+}
+PUBLIC_DISABLED = "Disabled in public demo mode"
+PUBLIC_RUN_DISABLED = (
+    "Running visitor code is turned off in this public demo. Click Run Security "
+    "Demo to see Foundry-Guard in action."
+)
+
+
+class RateLimiter:
+    """In-memory sliding window per (client, bucket)."""
+
+    MAX_KEYS = 10_000
+
+    def __init__(self) -> None:
+        self.hits: dict[tuple[str, str], deque[float]] = {}
+        self.lock = threading.Lock()
+
+    def retry_after(self, client: str, bucket: str) -> int:
+        """Record a request and return 0, or the seconds to wait if over limit."""
+        now = time.monotonic()
+        cutoff = now - RATE_WINDOW_SECONDS
+        with self.lock:
+            if len(self.hits) >= self.MAX_KEYS:
+                for key in [k for k, v in self.hits.items() if v[-1] <= cutoff]:
+                    del self.hits[key]
+                if len(self.hits) >= self.MAX_KEYS and (client, bucket) not in self.hits:
+                    return RATE_WINDOW_SECONDS
+            hits = self.hits.setdefault((client, bucket), deque())
+            while hits and hits[0] <= cutoff:
+                hits.popleft()
+            if len(hits) >= RATE_LIMITS[bucket]:
+                return max(1, int(hits[0] - cutoff) + 1)
+            hits.append(now)
+            return 0
+
+
+RATE_LIMITER = RateLimiter()
+
+
+def _client_ip(handler: BaseHTTPRequestHandler) -> str:
+    forwarded = handler.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return forwarded[:64] or str(handler.client_address[0])
+
+
+def _state_lock(state: dict[str, Any]) -> Any:
+    """Public visitors must not wait on each other's model calls."""
+    return state["lock"] if PUBLIC_DEMO else SESSION_LOCK
+
 
 HTML_PAGE = r"""<!doctype html>
 <html lang="en">
@@ -55,7 +122,7 @@ button,input,textarea,select{font:inherit;color:inherit}
 button{cursor:pointer}
 button:disabled,select:disabled{cursor:default;opacity:.45}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.top{position:sticky;top:0;z-index:5;height:58px;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 20px;background:rgba(20,23,28,.92);backdrop-filter:blur(10px)}
+.top{position:sticky;top:0;z-index:5;min-height:58px;flex-wrap:wrap;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 20px;background:rgba(20,23,28,.92);backdrop-filter:blur(10px)}
 .brand{font-weight:650;letter-spacing:-.01em;white-space:nowrap}
 .brand small{margin-left:9px;color:var(--quiet);font-weight:400;font-size:12px}
 .top-actions{display:flex;gap:8px;align-items:center}
@@ -136,7 +203,7 @@ pre{margin:0;padding:14px 16px;background:var(--deep);overflow:auto;max-height:4
 .item-head{display:flex;justify-content:space-between;gap:8px;font-weight:600}
 .toast{position:fixed;top:68px;left:50%;transform:translateX(-50%);z-index:12;background:var(--raised);border:1px solid #465064;border-radius:10px;padding:9px 15px;font-size:13px;max-width:calc(100vw - 24px)}
 .toast.error{border-color:#80504b;color:var(--bad)}
-@media(max-width:600px){.top{padding:0 10px}.brand small,.wide-only{display:none}.pill{padding:5px 10px;font-size:11.5px}.stream{padding:18px 14px 250px}.kv{grid-template-columns:1fr}}
+@media(max-width:600px){.top{padding:8px 10px}.top-actions{flex-wrap:wrap;gap:6px}.brand small,.wide-only{display:none}.pill{padding:5px 10px;font-size:11.5px}.stream{padding:18px 14px 250px}.kv{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.drawer{transition:none}.thinking{animation:none}}
 </style>
 </head>
@@ -144,6 +211,7 @@ pre{margin:0;padding:14px 16px;background:var(--deep);overflow:auto;max-height:4
 <header class="top">
   <div class="brand">Foundry-Code<small>Interactive Studio</small></div>
   <div class="top-actions">
+    <span class="pill" id="sandbox-pill" hidden>Public Sandbox (Read-Only)</span>
     <button class="pill" id="status-pill" type="button" aria-haspopup="dialog" aria-controls="drawer" aria-expanded="false">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l8 3v5c0 5-3.500 8.500-8 10-4.500-1.500-8-5-8-10V6z"/></svg>
       <span id="status-text">Connecting…</span>
@@ -352,7 +420,16 @@ function codeCard(host, data) {
     button("Undo", "button", () => showUndo(current)),
   ];
   const actions = el("div", "actions");
+  const mode = state.status || {};
+  if (mode.public_demo) {
+    current.buttons = current.buttons.slice(0, 1);
+    if (!mode.run_enabled) {
+      current.buttons[0].disabled = true;
+      current.buttons[0].title = "Running visitor code is turned off in this public demo.";
+    }
+  }
   actions.append(...current.buttons);
+  if (mode.public_demo && !mode.run_enabled) actions.append(el("span", "meta", "Running visitor code is off here. Try Run Security Demo."));
   card.append(actions, results);
   host.append(card);
   state.card = current;
@@ -593,6 +670,7 @@ function renderStatus(data) {
   fill("alerts", ((data.alerts || {}).rows || []).map((row) => item(row.coin + " · " + row.signal_type, null,
     [el("span", "meta", "funding " + row.ann_funding + " · " + row.timestamp_utc)])), "No alerts in hl_funding.db.");
   renderStudio(data.studio);
+  $("sandbox-pill").hidden = !data.public_demo;
   $("show-working").hidden = !data.working_code;
 }
 async function refresh() {
@@ -760,7 +838,8 @@ def get_status() -> dict[str, Any]:
         errors.append(policy_error)
 
     try:
-        verification = main.verify_audit_ledger()
+        with AUDIT_LOCK:
+            verification = main.verify_audit_ledger()
         verified_entries = verification.get("entries", [])
         if not isinstance(verified_entries, list):
             verified_entries = []
@@ -834,10 +913,15 @@ def _session_state(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
     with SESSION_LOCK:
         state = SESSION_STATES.get(session_id)
         if state is None:
-            try:
-                script_path, working_code = _read_working_script()
-            except main.AssistantError:
-                script_path, working_code = Path(main.SCRIPT_PATH), ""
+            script_path, working_code = Path(main.SCRIPT_PATH), ""
+            if PUBLIC_DEMO:
+                while len(SESSION_STATES) >= MAX_PUBLIC_SESSIONS:
+                    del SESSION_STATES[next(iter(SESSION_STATES))]
+            else:
+                try:
+                    script_path, working_code = _read_working_script()
+                except main.AssistantError:
+                    pass
             assistant = main.CodingAssistant()
             assistant.loaded_script_target = script_path.name
             assistant.loaded_script_snapshot = working_code or None
@@ -849,6 +933,7 @@ def _session_state(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
                 "mode": "chat",
                 "working_code": working_code,
                 "latest_target": None,
+                "lock": threading.RLock(),
             }
             SESSION_STATES[session_id] = state
         return state
@@ -908,11 +993,18 @@ def _read_working_script() -> tuple[Path, str]:
         raise main.AssistantError(f"Could not read the working script: {error}") from None
 
 
+def _baseline(state: dict[str, Any]) -> tuple[Path, str]:
+    if PUBLIC_DEMO:
+        return Path(main.SCRIPT_PATH), state["working_code"]
+    return _read_working_script()
+
+
 def _store_candidate(
     state: dict[str, Any], before_path: Path, before: str, code: str
 ) -> dict[str, Any]:
     """Save a validated candidate as the working copy and describe the change."""
-    main._save_code(code)
+    if not PUBLIC_DEMO:
+        main._save_code(code)
     diff, added, removed = main._render_unified_diff(
         before, code, before_path.name, before_path.name
     )
@@ -1023,6 +1115,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:")
+        retry_after = getattr(self, "_retry_after", None)
+        if retry_after:
+            self.send_header("Retry-After", str(retry_after))
         session_cookie = getattr(self, "_studio_session_cookie", None)
         if session_cookie:
             secure = (
@@ -1039,6 +1134,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _json(self, status: int, payload: dict[str, Any]) -> None:
+        if PUBLIC_DEMO and isinstance(payload.get("error"), str):
+            payload["error"] = main.redact_sensitive_output(payload["error"])
         body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
         self._send(status, "application/json; charset=utf-8", body)
 
@@ -1050,8 +1147,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send(204, "image/x-icon", b"")
         elif self.path == "/api/status":
             state = _session_state(self)
-            with SESSION_LOCK:
+            with nullcontext() if PUBLIC_DEMO else SESSION_LOCK:
                 payload = get_status()
+                payload["public_demo"] = PUBLIC_DEMO
+                payload["run_enabled"] = not PUBLIC_DEMO or PUBLIC_RUN
                 payload["studio"] = _assistant_payload(
                     state["assistant"], state["mode"]
                 )
@@ -1099,7 +1198,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             mode = "code" if is_code else "chat"
 
         state = _session_state(self)
-        with SESSION_LOCK:
+        with _state_lock(state):
             assistant = state["assistant"]
             assistant.ensure_configured()
             state["mode"] = mode
@@ -1120,7 +1219,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 }
                 if mode == "code":
                     candidate = main.extract_code(completion.text)
-                    before_path, before = _read_working_script()
+                    before_path, before = _baseline(state)
                     compliant = main._ensure_spec_compliance(assistant, candidate)
                     if compliant is None:
                         self._json(422, {
@@ -1149,7 +1248,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         goal: str,
     ) -> None:
         """Run the CLI's bounded planner; only the finished script is saved."""
-        before_path, before = _read_working_script()
+        before_path, before = _baseline(state)
         steps = main._request_plan(assistant, goal)
         current = before
         for index, step in enumerate(steps, 1):
@@ -1195,7 +1294,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if not isinstance(selection, str) or not selection.strip() or len(selection) > 300:
             raise ValueError("A valid model selection is required.")
         state = _session_state(self)
-        with SESSION_LOCK:
+        with _state_lock(state):
             state["assistant"].select_model(selection)
             self._json(200, {"studio": _assistant_payload(
                 state["assistant"], state["mode"]
@@ -1205,7 +1304,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         _only_fields(payload, {"action", "rule"})
         action = payload.get("action")
         state = _session_state(self)
-        with SESSION_LOCK:
+        with _state_lock(state):
             assistant = state["assistant"]
             if action == "add":
                 raw_rule = payload.get("rule")
@@ -1243,7 +1342,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         ):
             raise ValueError("The reviewed script receipt is invalid.")
         state = _session_state(self)
-        with SESSION_LOCK:
+        if PUBLIC_DEMO:
+            self._run_public(state)
+            return
+        with _state_lock(state):
             path, code = _read_working_script()
             if not code.strip():
                 raise main.AssistantError("Generate working code before running it.")
@@ -1293,6 +1395,36 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "receipt": digest,
                 "policy_profile": profile,
                 "studio": _assistant_payload(state["assistant"], state["mode"]),
+            })
+
+    def _run_public(self, state: dict[str, Any]) -> None:
+        """Run the visitor's session code under a fixed deny-all policy.
+
+        Approval fields are ignored and policies.json is never read or written.
+        """
+        with _state_lock(state):
+            code = state["working_code"]
+            if not code.strip():
+                raise main.AssistantError("Generate working code before running it.")
+            path = Path(main.WORKSPACE_DIR) / f".public_run_{secrets.token_hex(8)}.py"
+            data = code.encode("utf-8")
+            try:
+                path.write_bytes(data)
+                result = main._run_guarded_script(
+                    path, [], (), "tool_execution", "default",
+                    {"domains": [], "write_paths": [], "allow_subprocess": False},
+                )
+            finally:
+                path.unlink(missing_ok=True)
+            output = "\n".join(
+                part for part in (result.stdout or "", result.stderr or "") if part
+            )[-MAX_DEMO_OUTPUT_CHARS:]
+            self._json(200, {
+                "approval_required": False,
+                "returncode": result.returncode,
+                "output": output,
+                "receipt": hashlib.sha256(data).hexdigest(),
+                "policy_profile": "default",
             })
 
     def _save(self, payload: dict[str, Any]) -> None:
@@ -1406,6 +1538,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if not self._is_same_origin():
             self._json(403, {"error": "Same-origin request required"})
             return
+        if PUBLIC_DEMO:
+            if self.path in {"/api/save", "/api/undo"}:
+                self._json(403, {"error": PUBLIC_DISABLED})
+                return
+            if self.path == "/api/run" and not PUBLIC_RUN:
+                self._json(403, {"error": PUBLIC_RUN_DISABLED})
+                return
+            bucket = RATE_BUCKETS.get(self.path)
+            if bucket:
+                wait = RATE_LIMITER.retry_after(_client_ip(self), bucket)
+                if wait:
+                    self._retry_after = wait
+                    self._json(429, {"error": RATE_MESSAGES[bucket]})
+                    return
         try:
             payload = _request_body(self)
         except OverflowError as error:
@@ -1495,11 +1641,44 @@ def _create_http_server(host: str, port: int) -> ThreadingHTTPServer:
     return ThreadingHTTPServer((host, port), DashboardHandler)
 
 
+def _harden_public_process() -> None:
+    """Stop child scripts reading this process's memory or environment in /proc."""
+    try:
+        failed = ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE = 0
+    except (OSError, AttributeError):
+        failed = True
+    if failed and PUBLIC_RUN:
+        raise SystemExit("Cannot protect server secrets; refusing to enable public Run.")
+
+
+def _serialize_audit_writes() -> None:
+    """Concurrent visitors must not fork the hash chain."""
+    append = main._append_audit_entry
+    if getattr(append, "_serialized", False):
+        return
+
+    def locked_append(*args: Any, **kwargs: Any) -> Any:
+        with AUDIT_LOCK:
+            return append(*args, **kwargs)
+
+    locked_append._serialized = True
+    main._append_audit_entry = locked_append
+
+
 def main_cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the local Foundry-Code interactive studio.")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address")
     parser.add_argument("--port", type=int, default=5000, help="HTTP port (default: 5000)")
+    parser.add_argument(
+        "--public-demo", action="store_true",
+        help="Read-only, rate-limited mode for a public deployment",
+    )
     args = parser.parse_args(argv)
+    global PUBLIC_DEMO
+    PUBLIC_DEMO = PUBLIC_DEMO or args.public_demo
+    if PUBLIC_DEMO:
+        _harden_public_process()
+        _serialize_audit_writes()
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     server = _create_http_server(args.host, args.port)

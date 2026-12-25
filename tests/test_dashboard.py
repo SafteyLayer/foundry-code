@@ -682,5 +682,114 @@ class DashboardRouteTests(unittest.TestCase):
             thread.join(timeout=2)
 
 
+class PublicDemoTests(unittest.TestCase):
+    """Reuses the route fixtures without re-running the local-mode tests."""
+
+    setUp = DashboardRouteTests.setUp
+
+    def _public(self, run=False):
+        for name, value in (
+            ("PUBLIC_DEMO", True), ("PUBLIC_RUN", run),
+            ("RATE_LIMITER", dashboard.RateLimiter()),
+        ):
+            self.enterContext(patch.object(dashboard, name, value))
+
+    def _error(self, path, payload):
+        with self.assertRaises(HTTPError) as caught:
+            self._json_request(path, payload)
+        return caught.exception.code, json.load(caught.exception)["error"]
+
+    def test_save_and_undo_are_forbidden(self):
+        self._public()
+        for path in ("/api/save", "/api/undo"):
+            self.assertEqual(
+                self._error(path, {"filename": "x.py"}),
+                (403, "Disabled in public demo mode"),
+            )
+        self.assertFalse((self.script_path.parent / "x.py").exists())
+
+    def test_visitors_get_an_empty_sandbox_and_never_write_the_script(self):
+        self._public()
+        status = json.load(self._request("/api/status"))
+        self.assertTrue(status["public_demo"])
+        self.assertEqual(status["working_code"], "")
+        assistant = FakeAssistant.instances[-1]
+        assistant.responses = [main.Completion(
+            "```python\nprint('visitor')\n```", "gemini", "model", 1, 1
+        )]
+        json.load(self._json_request("/api/chat", {"message": "x", "mode": "code"}))
+        self.assertEqual(
+            self.script_path.read_text(encoding="utf-8"), 'print("workspace")\n'
+        )
+
+    def test_run_is_off_by_default(self):
+        self._public()
+        with patch.object(main, "_run_guarded_script") as run:
+            code, _ = self._error("/api/run", {"approve_passport": True})
+        self.assertEqual(code, 403)
+        run.assert_not_called()
+
+    def test_enabled_run_is_deny_all_and_never_persists_a_passport(self):
+        self._public(run=True)
+        before = self.policy_path.read_bytes()
+        self._request("/api/status").read()
+        next(iter(dashboard.SESSION_STATES.values()))["working_code"] = "print(1)\n"
+        completed = subprocess.CompletedProcess([], 0, "1\n", "")
+        with patch.object(main, "_run_guarded_script", return_value=completed) as run, \
+                patch.object(main, "_save_passport") as save:
+            result = json.load(self._json_request(
+                "/api/run", {"approve_passport": True, "script_sha256": "0" * 64}
+            ))
+        self.assertEqual(result["policy_profile"], "default")
+        self.assertEqual(run.call_args.args[5], {
+            "domains": [], "write_paths": [], "allow_subprocess": False,
+        })
+        self.assertFalse(run.call_args.args[0].exists())
+        save.assert_not_called()
+        self.assertEqual(self.policy_path.read_bytes(), before)
+
+    def test_chat_is_limited_per_ip_with_a_sliding_window(self):
+        self._public()
+        with patch.object(dashboard.time, "monotonic", return_value=1000.0):
+            for _ in range(10):
+                json.load(self._json_request("/api/chat", {"message": "hi"}))
+            code, message = self._error("/api/chat", {"message": "hi"})
+            self.assertEqual(code, 429)
+            self.assertIn("Run Security Demo", message)
+            limiter = dashboard.RATE_LIMITER
+            self.assertEqual(limiter.retry_after("203.0.113.9", "chat"), 0)
+        with patch.object(dashboard.time, "monotonic", return_value=4601.0):
+            json.load(self._json_request("/api/chat", {"message": "hi"}))
+
+    def test_demo_works_and_shares_the_thirty_per_hour_limit(self):
+        self._public()
+        completed = subprocess.CompletedProcess([], 0, "ok", "")
+        with patch.object(dashboard.subprocess, "run", return_value=completed):
+            for _ in range(30):
+                response = self._json_request("/api/demo", {})
+                self.assertEqual(response.status, 200)
+                response.read()
+            self.assertEqual(self._error("/api/demo", {})[0], 429)
+
+    def test_flag_and_deployment_origins(self):
+        with patch.object(dashboard, "PUBLIC_DEMO", False), \
+                patch.object(dashboard, "ThreadingHTTPServer") as server, \
+                patch.object(dashboard, "_harden_public_process") as harden, \
+                patch.object(dashboard, "_serialize_audit_writes"):
+            server.return_value.server_address = ("127.0.0.1", 5000)
+            dashboard.main_cli(["--public-demo"])
+            self.assertTrue(dashboard.PUBLIC_DEMO)
+            harden.assert_called_once_with()
+        for host in ("studio.replit.app", "studio.replit.dev"):
+            self.assertTrue(dashboard._same_origin(SimpleNamespace(headers={
+                "Origin": f"https://{host}", "Host": host,
+            })))
+
+
+for _name, _helper in list(vars(DashboardRouteTests).items()):
+    if not _name.startswith(("test", "__")) and _name != "setUp":
+        setattr(PublicDemoTests, _name, _helper)
+
+
 if __name__ == "__main__":
     unittest.main()
