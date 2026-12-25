@@ -41,366 +41,633 @@ SESSION_LOCK = threading.RLock()
 HTML_PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <title>Foundry-Guard · Governance</title>
-  <style>
-    :root {
-      color-scheme: dark;
-      --bg: #090b10; --surface: #11151d; --surface-2: #171d27;
-      --line: #252d3a; --text: #f2f5fa; --muted: #97a2b3;
-      --green: #5be0a1; --red: #ff737e; --amber: #f6c66b;
-      --blue: #82b8ff; --radius: 18px;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; min-height: 100vh; color: var(--text);
-      background: radial-gradient(ellipse at 12% -10%, #18263a 0, transparent 38%),
-                  radial-gradient(ellipse at 100% 0%, #211a2a 0, transparent 30%), var(--bg);
-    }
-    .shell { width: min(1440px, calc(100% - 40px)); margin: auto; padding: 42px 0 64px; }
-    header { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; margin-bottom: 28px; }
-    .eyebrow { color: var(--blue); text-transform: uppercase; letter-spacing: .16em; font-size: 11px; font-weight: 700; }
-    h1 { margin: 8px 0 7px; font-size: clamp(30px, 4vw, 44px); letter-spacing: -.045em; }
-    .subtitle { margin: 0; color: var(--muted); font-size: 14px; }
-    button {
-      border: 1px solid #5989c9; color: #f8fbff; cursor: pointer; border-radius: 12px;
-      background: linear-gradient(180deg, #3379cb, #205da5); padding: 12px 17px;
-      font: inherit; font-size: 13px; font-weight: 700; box-shadow: 0 8px 24px #102d4c88;
-    }
-    button:hover { filter: brightness(1.13); }
-    button:disabled { opacity: .6; cursor: wait; }
-    .grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 16px; }
-    .card {
-      min-width: 0; border: 1px solid #ffffff12; border-radius: var(--radius);
-      background: linear-gradient(145deg, #151a23ee, #10141bee);
-      box-shadow: 0 18px 50px #0003; backdrop-filter: blur(14px); padding: 21px;
-    }
-    .kpis { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; padding: 13px; }
-    .metric { padding: 15px 17px; border-radius: 13px; background: #ffffff05; border: 1px solid #ffffff0a; }
-    .metric-label { display: block; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .12em; }
-    .metric-value { display: block; margin-top: 12px; font-size: 26px; font-weight: 700; letter-spacing: -.04em; }
-    .metric-value.status { font-size: 16px; letter-spacing: .02em; }
-    .good { color: var(--green); } .bad { color: var(--red); } .warn { color: var(--amber); }
-    .policies { grid-column: 1 / -1; }
-    .audit { grid-column: span 7; } .alerts { grid-column: span 5; }
-    .section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 17px; }
-    h2 { margin: 0; font-size: 17px; letter-spacing: -.02em; }
-    .section-note { color: var(--muted); font-size: 11px; }
-    .policy-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 11px; }
-    .policy { background: #080b10a8; border: 1px solid var(--line); border-radius: 14px; padding: 15px; }
-    .policy.default { border-color: #8e6d32; background: linear-gradient(145deg, #251e12aa, #11151d); }
-    .policy-title { display: flex; justify-content: space-between; align-items: center; margin-bottom: 13px; font-size: 13px; font-weight: 700; }
-    .deny { color: var(--amber); font-size: 10px; text-transform: uppercase; letter-spacing: .1em; }
-    .rule { margin-top: 10px; }
-    .rule-label { display: block; color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .1em; margin-bottom: 6px; }
-    .badges { display: flex; flex-wrap: wrap; gap: 5px; }
-    .badge { overflow-wrap: anywhere; background: #222b38; border: 1px solid #ffffff0d; border-radius: 7px; padding: 4px 7px; color: #cbd5e2; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .badge.allow { color: var(--green); background: #123124; }
-    .badge.deny-badge { color: var(--red); background: #351b21; }
-    .table-wrap { overflow-x: auto; }
-    table { border-collapse: collapse; width: 100%; font-size: 12px; }
-    th { color: var(--muted); text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: .1em; font-weight: 600; }
-    th, td { padding: 11px 9px; border-bottom: 1px solid #ffffff0d; vertical-align: top; }
-    td { color: #dbe2eb; }
-    .event { display: inline-block; border-radius: 6px; padding: 4px 6px; background: #1c2c40; color: var(--blue); font: 10px ui-monospace, monospace; white-space: nowrap; }
-    .event.failed_spec_validation { background: #39251a; color: var(--amber); }
-    .hash { color: #8996a8; font: 10px ui-monospace, monospace; white-space: nowrap; }
-    .empty { color: var(--muted); text-align: center; padding: 28px 10px; font-size: 13px; }
-    .alerts-table td:nth-child(2) { font-weight: 700; }
-    .demo-output { display: none; margin-top: 16px; border-radius: 12px; padding: 14px; background: #080b10; border: 1px solid var(--line); }
-    .demo-output.visible { display: block; }
-    .demo-output pre { white-space: pre-wrap; overflow-wrap: anywhere; color: #cbd5e2; font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; max-height: 360px; overflow: auto; }
-    .notice { color: var(--amber); font-size: 12px; margin-top: 12px; }
-    footer { margin-top: 19px; color: #788394; font-size: 11px; text-align: right; }
-    @media (max-width: 850px) { .audit, .alerts { grid-column: 1 / -1; } }
-    @media (max-width: 600px) {
-      .shell { width: min(100% - 24px, 1440px); padding-top: 26px; }
-      header { flex-direction: column; } button { width: 100%; }
-      .kpis { grid-template-columns: repeat(2, 1fr); }
-      .metric { padding: 13px; } .metric-value { font-size: 22px; }
-      .card { padding: 16px; }
-    }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Foundry-Code · Interactive Studio</title>
+<style>
+:root{color-scheme:dark;--bg:#14171c;--surface:#1b1f26;--raised:#222731;--deep:#101318;--line:#2d333e;--ink:#e8eaee;--muted:#9aa3b2;--quiet:#6f7889;--accent:#8fb4ff;--good:#7fd6a4;--bad:#f09a92;--warn:#e8c279;--mono:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{scroll-behavior:smooth}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.6;-webkit-font-smoothing:antialiased}
+button,input,textarea,select{font:inherit;color:inherit}
+button{cursor:pointer}
+button:disabled,select:disabled{cursor:default;opacity:.45}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.top{position:sticky;top:0;z-index:5;height:58px;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 20px;background:rgba(20,23,28,.92);backdrop-filter:blur(10px)}
+.brand{font-weight:650;letter-spacing:-.01em;white-space:nowrap}
+.brand small{margin-left:9px;color:var(--quiet);font-weight:400;font-size:12px}
+.top-actions{display:flex;gap:8px;align-items:center}
+.pill{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);background:transparent;border-radius:999px;padding:6px 13px;font-size:12.5px;line-height:1.4;white-space:nowrap}
+.pill:not(:disabled):hover{background:var(--raised)}
+.pill.good{color:var(--good)}.pill.bad{color:var(--bad);border-color:#6d3f3c}
+.pill svg{width:14px;height:14px;flex:none}
+.stream{max-width:800px;margin:0 auto;padding:28px 22px 230px;display:flex;flex-direction:column;gap:28px}
+.empty-state{min-height:calc(100vh - 330px);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:22px}
+.empty-state h1{margin:0;font-size:clamp(24px,4vw,32px);font-weight:600;letter-spacing:-.025em;line-height:1.25}
+.empty-state p{margin:-10px 0 0;color:var(--muted);font-size:14px}
+.starters{display:flex;flex-wrap:wrap;justify-content:center;gap:10px}
+.starter{border:1px solid var(--line);background:var(--surface);border-radius:14px;padding:12px 16px;font-size:13.5px;max-width:240px;text-align:left;line-height:1.45}
+.starter:hover{background:var(--raised);border-color:#465064}
+.link{border:0;background:none;padding:0;color:var(--quiet);font-size:12.5px;text-decoration:underline;text-underline-offset:3px}
+.link:hover{color:var(--ink)}
+.msg.user{align-self:flex-end;max-width:85%;background:var(--raised);border-radius:18px;padding:11px 17px;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.assistant{display:flex;flex-direction:column;gap:12px;min-width:0}
+.prose{white-space:pre-wrap;overflow-wrap:anywhere}
+.prose code{font:13px var(--mono);background:var(--raised);border-radius:5px;padding:1px 5px}
+.meta{color:var(--quiet);font-size:12px}
+.error-text{color:var(--bad)}
+.thinking{color:var(--muted);animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.4}}
+.card{border:1px solid var(--line);border-radius:14px;background:var(--surface);overflow:hidden}
+.card-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:11px 15px}
+.card-title{font:12.5px var(--mono)}
+.badges{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.badge{font:11.5px var(--mono);border-radius:6px;padding:2px 7px;background:var(--raised);color:var(--muted);overflow-wrap:anywhere}
+.badge.good{color:var(--good);background:#1d3329}.badge.bad{color:var(--bad);background:#372526}.badge.warn{color:var(--warn);background:#342d1f}
+button.badge{border:0}
+details{border-top:1px solid var(--line)}
+summary{cursor:pointer;padding:8px 15px;font-size:12.5px;color:var(--muted);user-select:none}
+pre{margin:0;padding:14px 16px;background:var(--deep);overflow:auto;max-height:420px;font:12.5px/1.65 var(--mono);tab-size:4}
+.wrap{white-space:pre-wrap;overflow-wrap:anywhere}
+.tk-c{color:var(--quiet);font-style:italic}.tk-s{color:#a8d8a0}.tk-k{color:#c3a6ff}.tk-n{color:#efbd84}
+.diffline{display:block;min-height:1.65em}
+.diffline.add{background:#1b3226;color:#b5e8c8}.diffline.remove{background:#382527;color:#f3b4ae}.diffline.hunk{color:var(--accent)}
+.notices{padding:9px 15px;border-top:1px solid var(--line);color:var(--warn);font-size:12.5px}
+.actions{display:flex;flex-wrap:wrap;gap:8px;padding:11px 15px;border-top:1px solid var(--line)}
+.button{border:1px solid var(--line);background:var(--raised);border-radius:9px;padding:7px 13px;font-size:13px;line-height:1.4}
+.button:not(:disabled):hover{filter:brightness(1.18)}
+.button.primary{background:var(--ink);border-color:var(--ink);color:#14171c;font-weight:600}
+.results:empty{display:none}
+.results{display:flex;flex-direction:column;gap:10px;padding:0 15px 15px}
+.sub{border:1px solid var(--line);border-radius:11px;padding:12px;background:#181c23;display:flex;flex-direction:column;gap:9px}
+.sub.approval{border-color:#66562f}
+.sub pre{border-radius:8px;max-height:300px}
+.kv{display:grid;grid-template-columns:130px 1fr;gap:6px 10px;font-size:12.5px}
+.kv dt{font-family:var(--mono);color:var(--muted)}.kv dd{margin:0}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.field{background:var(--deep);border:1px solid var(--line);border-radius:9px;padding:7px 11px;font-size:13px;min-width:0;flex:1}
+.composer-wrap{position:fixed;left:0;right:0;bottom:0;padding:26px 16px 16px;background:linear-gradient(transparent,var(--bg) 34%);z-index:4}
+.composer{position:relative;max-width:770px;margin:0 auto;border:1px solid #394150;background:var(--surface);border-radius:22px;padding:12px 12px 10px;box-shadow:0 12px 40px rgba(0,0,0,.35)}
+.composer:focus-within{border-color:#55627a}
+.composer textarea{display:block;width:100%;border:0;outline:0;background:transparent;resize:none;min-height:28px;max-height:200px;padding:2px 6px 8px}
+.composer-bar{display:flex;flex-wrap:wrap;gap:7px;align-items:center}
+.composer select{appearance:none;background:transparent;border:1px solid var(--line);border-radius:999px;padding:5px 12px;font-size:12.5px;max-width:150px}
+.composer select option{background:var(--surface)}
+.segmented{display:inline-flex;border:1px solid var(--line);border-radius:999px;padding:2px}
+.segmented button{border:0;background:none;border-radius:999px;padding:3px 11px;font-size:12px;color:var(--muted)}
+.segmented button[aria-pressed="true"]{background:var(--raised);color:var(--ink)}
+.send{margin-left:auto;width:34px;height:34px;border-radius:50%;border:0;background:var(--ink);color:#14171c;font-size:17px;font-weight:700;line-height:1}
+.popover{position:absolute;bottom:calc(100% + 8px);left:12px;right:12px;max-width:420px;border:1px solid #394150;background:var(--surface);border-radius:14px;padding:14px;box-shadow:0 14px 44px rgba(0,0,0,.45);display:flex;flex-direction:column;gap:10px}
+.chip{display:inline-flex;gap:6px;align-items:center;font:11.5px var(--mono);background:var(--raised);border-radius:7px;padding:3px 8px;overflow-wrap:anywhere}
+.chip button{border:0;background:none;color:var(--muted);padding:0 2px}
+.backdrop{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:8}
+.drawer{position:fixed;top:0;right:0;bottom:0;width:min(440px,100%);z-index:9;background:var(--surface);border-left:1px solid var(--line);overflow:auto;padding:18px 20px 40px;transform:translateX(100%);visibility:hidden;transition:transform .22s ease,visibility .22s}
+.drawer.open{transform:none;visibility:visible}
+.drawer h2{font-size:14px;margin:26px 0 10px}
+.drawer-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.drawer-head h2{margin:0;font-size:16px}
+.metrics{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:16px}
+.metric{border:1px solid var(--line);border-radius:10px;padding:9px 12px}
+.metric span{display:block;color:var(--quiet);font-size:11.5px}.metric strong{font:15px var(--mono);font-weight:600}
+.list{display:flex;flex-direction:column;gap:8px}
+.item{border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:12.5px;display:flex;flex-direction:column;gap:6px;overflow-wrap:anywhere}
+.item-head{display:flex;justify-content:space-between;gap:8px;font-weight:600}
+.toast{position:fixed;top:68px;left:50%;transform:translateX(-50%);z-index:12;background:var(--raised);border:1px solid #465064;border-radius:10px;padding:9px 15px;font-size:13px;max-width:calc(100vw - 24px)}
+.toast.error{border-color:#80504b;color:var(--bad)}
+@media(max-width:600px){.top{padding:0 10px}.brand small,.wide-only{display:none}.pill{padding:5px 10px;font-size:11.5px}.stream{padding:18px 14px 250px}.kv{grid-template-columns:1fr}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.drawer{transition:none}.thinking{animation:none}}
+</style>
 </head>
 <body>
-  <main class="shell">
-    <header>
-      <div>
-        <div class="eyebrow">Foundry-Guard · Local control plane</div>
-        <h1>Governance overview</h1>
-        <p class="subtitle">Read-only view of policy boundaries, audit integrity, and governed agent telemetry.</p>
-      </div>
-      <button id="demo-button" type="button">Run Live Security Demo</button>
-    </header>
-    <div class="grid">
-      <section class="card kpis" aria-label="Security metrics">
-        <div class="metric"><span class="metric-label">Audit chain</span><span id="chain" class="metric-value status">Loading…</span></div>
-        <div class="metric"><span class="metric-label">Governed executions</span><span id="executions" class="metric-value">—</span></div>
-        <div class="metric"><span class="metric-label">Blocked policy / spec</span><span id="blocked" class="metric-value">—</span></div>
-        <div class="metric"><span class="metric-label">Active policies</span><span id="policy-count" class="metric-value">—</span></div>
-      </section>
-      <section class="card policies">
-        <div class="section-head"><h2>Tool capability matrix</h2><span class="section-note">Policy rules · default denies access</span></div>
-        <div id="policies" class="policy-list"><div class="empty">Loading policy rules…</div></div>
-      </section>
-      <section class="card audit">
-        <div class="section-head"><h2>Audit stream</h2><span class="section-note">Latest 25 records · hashes shortened</span></div>
-        <div id="audit" class="table-wrap"><div class="empty">Loading audit records…</div></div>
-      </section>
-      <section class="card alerts">
-        <div class="section-head"><h2>Alert telemetry</h2><span class="section-note">Read-only · latest signals</span></div>
-        <div id="alerts" class="table-wrap"><div class="empty">Loading alerts…</div></div>
-      </section>
-    </div>
-    <div id="notice" class="notice" role="status"></div>
-    <section id="demo-output" class="demo-output" aria-live="polite">
-      <div class="section-head"><h2>Security demo output</h2><span id="demo-result" class="section-note"></span></div>
-      <pre id="demo-text"></pre>
-    </section>
-    <footer id="updated">Connecting to local status endpoint…</footer>
-  </main>
-  <script>
-    const el = (id) => document.getElementById(id);
-    const text = (value) => value === null || value === undefined ? "—" : String(value);
-    function cell(value, className) {
-      const node = document.createElement("td");
-      if (className) node.className = className;
-      node.textContent = text(value);
-      return node;
-    }
-    function table(headers, rows, className = "") {
-      const wrap = document.createElement("div");
-      wrap.className = "table-wrap";
-      if (!rows.length) {
-        const empty = document.createElement("div");
-        empty.className = "empty"; empty.textContent = "No records available.";
-        wrap.append(empty); return wrap;
-      }
-      const tbl = document.createElement("table"); if (className) tbl.className = className;
-      const thead = document.createElement("thead"), hr = document.createElement("tr");
-      headers.forEach((label) => { const th = document.createElement("th"); th.textContent = label; hr.append(th); });
-      thead.append(hr); tbl.append(thead);
-      const body = document.createElement("tbody");
-      rows.forEach((values) => {
-        const tr = document.createElement("tr");
-        values.forEach((value) => {
-          if (value && typeof value === "object" && value.badge) {
-            const td = document.createElement("td"), badge = document.createElement("span");
-            badge.className = "event " + value.className; badge.textContent = value.badge; td.append(badge); tr.append(td);
-          } else tr.append(cell(value, value && value.className));
-        });
-        body.append(tr);
-      });
-      tbl.append(body); wrap.append(tbl); return wrap;
-    }
-    function badges(values, allowed) {
-      const wrap = document.createElement("div"); wrap.className = "badges";
-      (Array.isArray(values) && values.length ? values : [allowed ? "none" : "deny all"]).forEach((value) => {
-        const item = document.createElement("span");
-        item.className = "badge " + (allowed ? "allow" : "deny-badge");
-        item.textContent = String(value); wrap.append(item);
-      });
-      return wrap;
-    }
-    function renderPolicies(policies) {
-      const host = el("policies"); host.replaceChildren();
-      const entries = Object.entries(policies || {});
-      if (!entries.length) { host.innerHTML = '<div class="empty">No policy file or policy entries are available.</div>'; return; }
-      entries.forEach(([name, policy]) => {
-        const card = document.createElement("article"); card.className = "policy" + (name === "default" ? " default" : "");
-        const title = document.createElement("div"); title.className = "policy-title";
-        const label = document.createElement("span"); label.textContent = name; title.append(label);
-        if (name === "default") { const deny = document.createElement("span"); deny.className = "deny"; deny.textContent = "Deny by default"; title.append(deny); }
-        card.append(title);
-        [["Domains", policy.domains, Array.isArray(policy.domains) && policy.domains.length > 0],
-         ["Write paths", policy.write_paths, Array.isArray(policy.write_paths) && policy.write_paths.length > 0],
-         ["Subprocess", [policy.allow_subprocess ? "Allowed" : "Blocked"], !!policy.allow_subprocess]].forEach(([caption, values, allowed]) => {
-          const row = document.createElement("div"); row.className = "rule";
-          const heading = document.createElement("span"); heading.className = "rule-label"; heading.textContent = caption;
-          row.append(heading, badges(values, allowed)); card.append(row);
-        });
-        host.append(card);
-      });
-    }
-    function renderStatus(data) {
-      const auditStatus = data.audit || {};
-      el("chain").textContent = auditStatus.valid ? "CHAIN VERIFIED" : "INVALID";
-      el("chain").className = "metric-value status " + (auditStatus.valid ? "good" : "bad");
-      el("executions").textContent = text(data.counts?.governed_executions);
-      el("blocked").textContent = text(data.counts?.blocked_events);
-      el("policy-count").textContent = text(data.counts?.active_policies);
-      renderPolicies(data.policies);
-      el("audit").replaceChildren(table(["Timestamp (UTC)", "Event", "Script", "Exit", "SHA-256"], (data.audit?.recent || []).map((row) => [
-        row.timestamp_utc, {badge: row.event || "unknown", className: row.event || ""},
-        row.script, row.exit_code, {value: row.entry_hash, className: "hash"}
-      ])));
-      // Keep the hash in a dedicated monospaced cell without inserting ledger text as HTML.
-      el("audit").querySelectorAll("tbody tr").forEach((row, index) => {
-        const hashCell = row.lastElementChild;
-        hashCell.className = "hash";
-        hashCell.textContent = text(data.audit.recent[index]?.entry_hash).slice(0, 14) + "…";
-      });
-      el("alerts").replaceChildren(table(["Time (UTC)", "Coin", "Signal", "Funding"], (data.alerts?.rows || []).map((row) => [
-        row.timestamp_utc, row.coin, row.signal_type, row.ann_funding
-      ]), "alerts-table"));
-      const errors = data.errors || [];
-      el("notice").textContent = errors.join(" · ");
-      el("updated").textContent = "Last refreshed " + new Date().toLocaleTimeString();
-    }
-    async function refresh() {
-      try {
-        const response = await fetch("/api/status", {cache: "no-store"});
-        if (!response.ok) throw new Error("Status endpoint returned " + response.status);
-        renderStatus(await response.json());
-      } catch (error) {
-        el("notice").textContent = "Could not load dashboard status: " + error.message;
-      }
-    }
-    el("demo-button").addEventListener("click", async () => {
-      const button = el("demo-button"), output = el("demo-output");
-      button.disabled = true; button.textContent = "Running security demo…";
-      el("demo-text").textContent = "Running the fixed offline demo. This may take up to 30 seconds.";
-      el("demo-result").textContent = ""; output.classList.add("visible");
-      try {
-        const response = await fetch("/api/demo", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
-        const result = await response.json();
-        el("demo-text").textContent = result.output || result.error || "The demo returned no output.";
-        el("demo-result").textContent = result.timed_out ? "Timed out safely" : (result.returncode === 0 ? "Completed" : "Exit " + text(result.returncode));
-        await refresh();
-      } catch (error) {
-        el("demo-text").textContent = "Could not run demo: " + error.message;
-      } finally {
-        button.disabled = false; button.textContent = "Run Live Security Demo";
-      }
-    });
-    refresh();
-  </script>
-</body>
-</html>
-"""
+<header class="top">
+  <div class="brand">Foundry-Code<small>Interactive Studio</small></div>
+  <div class="top-actions">
+    <button class="pill" id="status-pill" type="button" aria-haspopup="dialog" aria-controls="drawer" aria-expanded="false">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l8 3v5c0 5-3.500 8.500-8 10-4.500-1.500-8-5-8-10V6z"/></svg>
+      <span id="status-text">Connecting…</span>
+    </button>
+    <button class="pill" id="demo" type="button" title="Run fixed security demo"><span>Run <span class="wide-only">Security </span>Demo</span></button>
+  </div>
+</header>
 
-STUDIO_HTML_PAGE = r"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark"><title>Foundry-Code · Interactive Studio</title>
-  <style>
-    :root{color-scheme:dark;--bg:#111719;--panel:#192124;--panel2:#202a2d;--deep:#101719;--line:#344144;--ink:#e5ece8;--muted:#99aaa5;--quiet:#71817c;--lime:#c5e77b;--coral:#f08e76;--amber:#e7bd71;--blue:#8dbbc2;--mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;--sans:"Avenir Next",Avenir,"Segoe UI",sans-serif;font-family:var(--sans)}
-    *{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 49% -20%,#304344 0,transparent 39%),var(--bg);color:var(--ink);font-size:13px}button,input,textarea,select{font:inherit}button{color:inherit}button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid var(--lime);outline-offset:2px}
-    .top{height:58px;display:flex;align-items:center;justify-content:space-between;padding:0 22px;border-bottom:1px solid var(--line);background:#131a1c;position:sticky;top:0;z-index:4}.brand{display:flex;align-items:center;gap:11px;font-weight:750;letter-spacing:.04em}.brandmark{width:27px;height:27px;display:grid;place-items:center;color:var(--lime);border:1px solid #91ad61;border-radius:6px;background:#293526;font:16px Georgia}.brand small{font-weight:400;color:var(--quiet);letter-spacing:0;margin-left:7px}.top-right{display:flex;align-items:center;gap:15px;color:var(--muted);font-size:11px}.dot{width:7px;height:7px;display:inline-block;border-radius:50%;background:var(--lime);margin-right:6px}
-    .layout{width:min(1680px,100%);margin:auto;padding:16px;display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:14px;align-items:start}.work{display:grid;grid-template-columns:minmax(300px,.82fr) minmax(420px,1.18fr);gap:12px;min-width:0}.panel{border:1px solid var(--line);background:var(--panel);border-radius:9px;min-width:0;overflow:hidden}.heading{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:11px 13px;border-bottom:1px solid #293538}.heading h2{font-size:11px;text-transform:uppercase;letter-spacing:.1em;margin:0}.label{display:block;color:var(--quiet);text-transform:uppercase;font-size:9px;letter-spacing:.11em;margin-bottom:7px}.controls{padding:13px;display:grid;gap:13px}.modes{display:grid;grid-template-columns:1fr 1fr;gap:5px;padding:3px;background:var(--deep);border:1px solid var(--line);border-radius:7px}.modes button{border:0;background:transparent;color:var(--muted);border-radius:5px;padding:7px;cursor:pointer;font-size:11px}.modes button.selected{background:#344143;color:var(--ink)}select,input,textarea{color:var(--ink);background:#111819;border:1px solid var(--line);border-radius:6px;padding:9px;width:100%}.field-row{display:flex;gap:7px}.field-row>*{min-width:0}.button{border:1px solid var(--line);background:#283235;border-radius:6px;padding:8px 10px;cursor:pointer;font-size:11px;transition:background .15s,transform .15s}.button:hover{background:#354346}.button:active{transform:translateY(1px)}.button.primary{background:var(--lime);color:#1d2819;border-color:var(--lime);font-weight:700}.button.danger{color:#f1a18c;border-color:#75483e;background:#352522}.button.small{padding:6px 8px;font-size:10px}.button:disabled{opacity:.5;cursor:wait}
-    .specs{padding:0 13px 12px;display:flex;flex-wrap:wrap;gap:6px}.spec{display:flex;align-items:center;gap:6px;background:#111819;border:1px solid var(--line);border-radius:6px;padding:5px 7px;color:#cbd6d1;font:10px var(--mono);overflow-wrap:anywhere}.spec button{border:0;background:none;color:var(--quiet);cursor:pointer;padding:0 2px}.spec button:hover{color:var(--coral)}.spec-empty{color:var(--quiet);font-size:11px}
-    .chat{height:min(560px,60vh);min-height:360px;display:flex;flex-direction:column}.chatlog{flex:1;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:13px}.message{display:grid;grid-template-columns:25px 1fr;gap:9px}.avatar{width:24px;height:24px;border-radius:6px;display:grid;place-items:center;font:10px var(--mono);background:#293c3c;color:var(--blue)}.message.assistant .avatar{background:#353b2b;color:var(--lime)}.role{font-size:10px;color:var(--muted);margin:1px 0 5px}.bodytext{font-size:11px;line-height:1.55;color:#c7d2cd;white-space:pre-wrap;overflow-wrap:anywhere}.compose{border-top:1px solid #293538;padding:10px}.compose textarea{resize:vertical;min-height:74px;font-size:11px;line-height:1.5}.compose-bottom{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:7px}.hint,.meta{color:var(--quiet);font-size:9px}.stats{display:flex;flex-wrap:wrap;gap:12px;padding:10px 13px;border-top:1px solid #293538;color:var(--muted);font:10px var(--mono)}.stats strong{font-weight:500;color:var(--ink)}.cost{color:var(--lime)!important}
-    .editor{display:flex;flex-direction:column;min-height:440px}.editorbar{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid #293538}.filename{color:var(--ink);font:10px var(--mono)}.actions{display:flex;gap:5px}.codebox,.diffbox,.output pre{overflow:auto;background:#12191b;margin:0;padding:13px;font:10px/1.7 var(--mono);white-space:pre;tab-size:4;min-height:220px;max-height:48vh;color:#dce5e0}.codebox{flex:1}.diffbox{max-height:250px;min-height:90px}.diffline{display:block}.diffline.add{background:#263521;color:#cde8ab}.diffline.remove{background:#382823;color:#f0a28e}.diffline.hunk{color:var(--blue)}.warnings{padding:0 13px 10px;color:var(--amber);font-size:10px;line-height:1.5}.action-panel{padding:12px;border-top:1px solid #293538;display:grid;gap:8px}.action-panel input{font:10px var(--mono)}.action-row{display:flex;gap:6px}.action-row>*{flex:1}.approval{padding:12px;border-top:1px solid #514c37;background:#27281f}.approval pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#d4d4c4;font:10px/1.5 var(--mono);margin:8px 0}.approval-buttons{display:flex;gap:7px}.approval-buttons>*{flex:1}
-    .side{display:grid;gap:12px;position:sticky;top:72px;max-height:calc(100vh - 86px);overflow:auto}.metrics{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:10px}.metric{padding:10px;background:#111819;border:1px solid #293538;border-radius:6px}.metric span{display:block;color:var(--quiet);font-size:9px;text-transform:uppercase;letter-spacing:.1em}.metric strong{display:block;margin-top:7px;font:15px var(--mono)}.good{color:var(--lime)}.bad{color:var(--coral)}.policy-list{padding:8px 12px;display:grid;gap:8px}.policy-card{border-top:1px solid #ffffff0a;padding:9px 0}.policy-title{font-size:10px;font-weight:700;display:flex;justify-content:space-between}.policy-title em{font-style:normal;color:var(--amber);font-size:9px}.cap{margin-top:6px;color:var(--muted);font-size:9px;line-height:1.5;overflow-wrap:anywhere}.badge{font:9px var(--mono);color:var(--lime);margin-right:5px}.badge.denied{color:var(--coral)}.tablewrap{overflow:auto;max-height:250px}table{border-collapse:collapse;width:100%;font-size:9px}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #ffffff0d;vertical-align:top}th{color:var(--quiet);text-transform:uppercase;font-size:8px;letter-spacing:.08em}td{color:#cbd6d1;overflow-wrap:anywhere}.empty{color:var(--quiet);padding:14px;font-size:10px;text-align:center}.event{color:var(--blue);font:9px var(--mono)}.hash{color:var(--quiet);font:9px var(--mono);white-space:nowrap}.output{display:none}.output.show{display:block}.output pre{white-space:pre-wrap;overflow-wrap:anywhere;min-height:30px;max-height:230px}.notice{padding:8px 12px;color:var(--amber);font-size:10px;line-height:1.45}.toast{position:fixed;bottom:14px;left:50%;transform:translate(-50%,12px);opacity:0;z-index:9;pointer-events:none;background:#263235;border:1px solid #526264;border-radius:7px;padding:10px 14px;max-width:calc(100vw - 24px);font-size:11px;transition:.18s}.toast.show{opacity:1;transform:translate(-50%,0)}.toast.error{border-color:#875748;color:#ffb6a0}
-    @media(max-width:1120px){.layout{grid-template-columns:1fr}.side{position:static;max-height:none;grid-template-columns:1fr 1fr}.side .wide{grid-column:1/-1}}
-    @media(max-width:760px){.top{padding:0 12px}.top-right .local{display:none}.layout{padding:10px}.work{grid-template-columns:1fr}.chat{height:420px}.side{grid-template-columns:1fr}.side .wide{grid-column:auto}.editor{min-height:350px}.codebox{max-height:45vh}}
-  </style>
-</head>
-<body>
-  <header class="top"><div class="brand"><span class="brandmark">F</span><span>FOUNDRY-CODE<small>Interactive Studio</small></span></div><div class="top-right"><span class="local"><i class="dot"></i>Local workspace</span><span id="connection">Connecting…</span><button class="button small" id="refresh" type="button">Refresh status</button></div></header>
-  <main class="layout">
-    <section class="work" aria-label="Coding workspace">
-      <div>
-        <section class="panel">
-          <div class="heading"><h2>Session controls</h2><span class="meta" id="active-model">Loading model…</span></div>
-          <div class="controls">
-            <div><span class="label">Assistant mode</span><div class="modes"><button type="button" data-mode="chat" class="selected" aria-pressed="true">Chat</button><button type="button" data-mode="code" aria-pressed="false">Code</button></div></div>
-            <div><label class="label" for="model">Available model</label><div class="field-row"><select id="model"></select><button class="button" id="apply-model" type="button">Apply</button></div></div>
-          </div>
-          <div class="heading"><h2>Session /spec rules</h2><button class="button small" id="clear-specs" type="button">Clear all</button></div>
-          <form class="controls" id="spec-form"><div class="field-row"><input id="spec-rule" maxlength="500" placeholder="e.g. max_lines:250" aria-label="New specification rule"><button class="button primary" type="submit">Add rule</button></div></form>
-          <div class="specs" id="specs"><span class="spec-empty">No active rules</span></div>
-        </section>
-        <section class="panel chat" style="margin-top:12px" aria-label="Assistant conversation">
-          <div class="heading"><h2>Conversation</h2><span class="meta" id="mode-label">CHAT MODE</span></div>
-          <div class="chatlog" id="chat-log" aria-live="polite"><div class="message assistant"><span class="avatar">F</span><div><div class="role">Foundry assistant</div><div class="bodytext">Start a conversation. Switch to Code mode when you want a complete Python script reviewed against your active specifications.</div></div></div></div>
-          <form class="compose" id="chat-form"><textarea id="message" maxlength="12000" placeholder="Ask a question or describe a Python script…" required></textarea><div class="compose-bottom"><span class="hint">Enter to send · Shift+Enter for a new line</span><button class="button primary" id="send" type="submit">Send</button></div></form>
-          <div class="stats"><span>Session tokens <strong id="tokens">0</strong></span><span>Input <strong id="input-tokens">0</strong></span><span>Output <strong id="output-tokens">0</strong></span><span>Cost <strong class="cost" id="cost">$0.00</strong></span></div>
-        </section>
+<main class="stream" id="stream" aria-live="polite">
+  <section class="empty-state" id="empty">
+    <h1>What would you like to build safely today?</h1>
+    <p>Code is checked against your rules, and nothing runs until you ask.</p>
+    <div class="starters">
+      <button class="starter" type="button" data-prompt="Write a Python script that summarizes a CSV file: row count, columns, and missing values per column.">Summarize a CSV file and find missing values</button>
+      <button class="starter" type="button" data-prompt="Write a Python script that reports disk usage for the current folder in a readable table.">Report disk usage in a readable table</button>
+      <button class="starter" type="button" data-prompt="How does Foundry-Guard style deny-by-default security protect generated scripts? Explain briefly.">Explain deny-by-default script security</button>
+    </div>
+    <button class="link" id="show-working" type="button" hidden>Open workspace_script.py · working copy</button>
+  </section>
+</main>
+
+<div class="composer-wrap">
+  <form class="composer" id="chat-form">
+    <div class="popover" id="spec-popover" hidden>
+      <strong>/spec rules</strong>
+      <div class="row"><input class="field" id="spec-rule" maxlength="500" placeholder="max_lines:200 or def:main" aria-label="New specification rule"><button class="button" id="spec-add" type="button">Add</button></div>
+      <div class="row"><button class="link" type="button" data-rule="max_lines:200">max_lines:200</button><button class="link" type="button" data-rule="def:main">def:main</button></div>
+      <div class="row" id="specs"></div>
+      <button class="link" id="clear-specs" type="button">Clear all rules</button>
+    </div>
+    <textarea id="message" rows="1" maxlength="12000" placeholder="Ask a question or describe a Python script…" aria-label="Message" title="Enter to send, Shift+Enter for a new line"></textarea>
+    <div class="composer-bar">
+      <select id="model" aria-label="Model"></select>
+      <div class="segmented" role="group" aria-label="Mode">
+        <button type="button" data-mode="auto" aria-pressed="true">Auto / Code</button>
+        <button type="button" data-mode="plan" aria-pressed="false">Multi-Step /plan</button>
       </div>
-      <section class="panel editor">
-        <div class="editorbar"><span class="filename" id="working-name">workspace_script.py · working copy</span><div class="actions"><button class="button small" id="undo" type="button">Undo</button><button class="button small" id="save" type="button">Save</button><button class="button small primary" id="run" type="button">Run</button></div></div>
-        <pre class="codebox" id="code" aria-label="Validated working code">No working code yet. Send a request in Code mode to create a candidate.</pre>
-        <div class="warnings" id="warnings"></div>
-        <div class="heading"><h2>Unified diff</h2><span class="meta" id="diff-count">No changes yet</span></div>
-        <pre class="diffbox" id="diff">A generated candidate diff will appear here.</pre>
-        <div class="action-panel"><label class="label" for="target">Save target inside the workspace</label><div class="field-row"><input id="target" value="solution.py" maxlength="500" aria-label="Workspace save filename"><button class="button" id="save-target" type="button">Save working code</button></div><div class="approval" id="approval" hidden></div><div class="action-row"><button class="button danger" id="demo" type="button">Run fixed security demo</button><span class="meta" id="editor-status">Nothing has been run automatically.</span></div><div class="output" id="output"><div class="label" id="output-title">Action output</div><pre id="output-text"></pre></div></div>
-      </section>
-    </section>
-    <aside class="side" aria-label="Governance and audit">
-      <section class="panel"><div class="heading"><h2>Governance overview</h2><span class="meta" id="updated">Loading</span></div><div class="metrics"><div class="metric"><span>Audit chain</span><strong id="chain">—</strong></div><div class="metric"><span>Governed runs</span><strong id="runs">0</strong></div><div class="metric"><span>Blocked events</span><strong id="blocked">0</strong></div><div class="metric"><span>Active passports</span><strong id="policy-count">0</strong></div></div><div class="notice" id="notice"></div></section>
-      <section class="panel"><div class="heading"><h2>Tool capability matrix</h2><span class="meta">Default deny</span></div><div class="policy-list" id="policies"><div class="empty">Loading policies…</div></div></section>
-      <section class="panel wide"><div class="heading"><h2>Audit stream</h2><span class="meta">Latest records</span></div><div class="tablewrap" id="audit"><div class="empty">Loading audit records…</div></div></section>
-      <section class="panel wide"><div class="heading"><h2>Alert telemetry</h2><span class="meta">Read-only</span></div><div class="tablewrap" id="alerts"><div class="empty">No alert telemetry.</div></div></section>
-    </aside>
-  </main>
-  <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script>
-  (() => {
-    "use strict";
-    const $ = (id) => document.getElementById(id);
-    const state = {mode:"chat", busy:false, overwrite:null, toastTimer:0};
-    const fmt = (value) => Number(value || 0).toLocaleString();
-    function toast(message, error=false) { const node=$("toast"); node.textContent=message; node.classList.toggle("error",error); node.classList.add("show"); clearTimeout(state.toastTimer); state.toastTimer=setTimeout(()=>node.classList.remove("show"),3600); }
-    async function api(path, body) {
-      const response=await fetch(path,{method:body===undefined?"GET":"POST",cache:"no-store",headers:body===undefined?{}:{"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
-      let result={}; try{result=await response.json()}catch(_){}
-      if(!response.ok) throw new Error(result.error || `Request failed (${response.status})`);
-      return result;
+      <button class="pill" id="spec-toggle" type="button" aria-expanded="false" aria-controls="spec-popover">+ Spec</button>
+      <button class="send" id="send" type="submit" aria-label="Send">↑</button>
+    </div>
+  </form>
+</div>
+
+<div class="backdrop" id="backdrop" hidden></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-label="Governance and audit">
+  <div class="drawer-head"><h2>Governance &amp; audit</h2><div class="row"><button class="button" id="refresh" type="button">Refresh</button><button class="button" id="drawer-close" type="button" aria-label="Close drawer">✕</button></div></div>
+  <div class="metrics">
+    <div class="metric"><span>Audit chain</span><strong id="chain">—</strong></div>
+    <div class="metric"><span>Governed runs</span><strong id="runs">0</strong></div>
+    <div class="metric"><span>Blocked events</span><strong id="blocked">0</strong></div>
+    <div class="metric"><span>Active passports</span><strong id="policy-count">0</strong></div>
+    <div class="metric"><span>Session tokens</span><strong id="tokens">0</strong></div>
+    <div class="metric"><span>Session cost</span><strong id="cost">$0.00</strong></div>
+  </div>
+  <p class="error-text" id="notice" role="status"></p>
+  <h2>Tool capability matrix</h2><div class="list" id="policies"></div>
+  <h2>Audit stream</h2><div class="list" id="audit"></div>
+  <h2>Alert telemetry</h2><div class="list" id="alerts"></div>
+</aside>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script>
+(() => {
+"use strict";
+const $ = (id) => document.getElementById(id);
+const state = {mode: "auto", busy: false, card: null, status: null, toastTimer: 0};
+const fmt = (value) => Number(value || 0).toLocaleString();
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+function button(label, className, action) {
+  const node = el("button", className, label);
+  node.type = "button";
+  if (action) node.addEventListener("click", action);
+  return node;
+}
+function toast(message, error) {
+  const node = $("toast");
+  node.textContent = message;
+  node.className = "toast" + (error ? " error" : "");
+  node.hidden = false;
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => { node.hidden = true; }, 4000);
+}
+async function api(path, body) {
+  const options = {cache: "no-store"};
+  if (body !== undefined) {
+    options.method = "POST";
+    options.headers = {"Content-Type": "application/json"};
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  let result = {};
+  try { result = await response.json(); } catch (_) {}
+  if (!response.ok) throw new Error(result.error || "Request failed (" + response.status + ")");
+  return result;
+}
+const scrollDown = () => window.scrollTo({top: document.body.scrollHeight});
+
+/* One request at a time: a run, save or new prompt must not overlap. */
+async function exclusive(task) {
+  if (state.busy) { toast("Wait for the current action to finish."); return; }
+  state.busy = true;
+  $("send").disabled = $("demo").disabled = true;
+  try { await task(); }
+  catch (error) { toast(error.message, true); }
+  finally {
+    state.busy = false;
+    $("send").disabled = $("demo").disabled = false;
+    await refresh();
+  }
+}
+
+/* Rendering. All model and ledger text is inserted with textContent only. */
+const PYTHON_TOKENS = /(#.*$)|("{3}[\s\S]*?"{3}|'{3}[\s\S]*?'{3}|[rRbBfFuU]{0,2}"(?:\\.|[^"\\\n])*"|[rRbBfFuU]{0,2}'(?:\\.|[^'\\\n])*')|\b(False|None|True|and|as|assert|async|await|break|class|continue|def|del|elif|else|except|finally|for|from|global|if|import|in|is|lambda|nonlocal|not|or|pass|raise|return|try|while|with|yield)\b|\b(\d+(?:\.\d+)?)\b/gm;
+function highlight(source) {
+  const pre = el("pre");
+  let last = 0;
+  for (const match of source.matchAll(PYTHON_TOKENS)) {
+    pre.append(source.slice(last, match.index));
+    const kind = match[1] ? "c" : match[2] ? "s" : match[3] ? "k" : "n";
+    pre.append(el("span", "tk-" + kind, match[0]));
+    last = match.index + match[0].length;
+  }
+  pre.append(source.slice(last));
+  return pre;
+}
+function richText(content) {
+  const fragment = document.createDocumentFragment();
+  String(content).split(/```/).forEach((part, index) => {
+    if (index % 2) {
+      const card = el("div", "card");
+      card.append(highlight(part.replace(/^[\w+-]*\n/, "").replace(/\n$/, "")));
+      fragment.append(card);
+    } else if (part.trim()) {
+      const block = el("div", "prose");
+      part.trim().split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/).forEach((piece) => {
+        if (/^`.+`$/.test(piece)) block.append(el("code", "", piece.slice(1, -1)));
+        else if (/^\*\*.+\*\*$/.test(piece)) block.append(el("strong", "", piece.slice(2, -2)));
+        else block.append(piece);
+      });
+      fragment.append(block);
     }
-    function addMessage(role, content) { const row=document.createElement("div"); row.className="message "+(role==="Foundry"?"assistant":""); const avatar=document.createElement("span"); avatar.className="avatar"; avatar.textContent=role==="Foundry"?"F":"You"; const body=document.createElement("div"); const who=document.createElement("div"); who.className="role"; who.textContent=role; const text=document.createElement("div"); text.className="bodytext"; text.textContent=content; body.append(who,text); row.append(avatar,body); $("chat-log").append(row); $("chat-log").scrollTop=$("chat-log").scrollHeight; }
-    function table(hostId, headers, rows) { const host=$(hostId); host.replaceChildren(); if(!rows.length){const empty=document.createElement("div");empty.className="empty";empty.textContent="No records available.";host.append(empty);return} const t=document.createElement("table"),thead=document.createElement("thead"),hr=document.createElement("tr"); headers.forEach(label=>{const th=document.createElement("th");th.textContent=label;hr.append(th)});thead.append(hr);t.append(thead);const body=document.createElement("tbody");rows.forEach(values=>{const tr=document.createElement("tr");values.forEach((value,index)=>{const td=document.createElement("td");td.textContent=value==null?"—":String(value);if(index===1)td.className="event";if(index===4)td.className="hash";tr.append(td)});body.append(tr)});t.append(body);host.append(t); }
-    function renderStudio(studio) {
-      if(!studio)return;
-      $("active-model").textContent=`${studio.provider || "unavailable"}:${studio.model || "—"}`;
-      $("mode-label").textContent=`${state.mode.toUpperCase()} MODE`;
-      $("tokens").textContent=fmt(studio.usage?.total_tokens); $("input-tokens").textContent=fmt(studio.usage?.input_tokens); $("output-tokens").textContent=fmt(studio.usage?.output_tokens); $("cost").textContent=studio.usage?.session_cost || "$0.00";
-      const select=$("model"), selected=`${studio.provider}:${studio.model}`; select.replaceChildren();
-      (studio.available_models||[]).forEach(entry=>entry.models.forEach(model=>{const option=document.createElement("option");option.value=`${entry.provider}:${model}`;option.textContent=option.value;if(option.value===selected)option.selected=true;select.append(option)}));
-      if(!select.options.length){const option=document.createElement("option");option.textContent="No model configured";option.value="";select.append(option);$("send").disabled=true}
-      const specs=$("specs");specs.replaceChildren();(studio.specs||[]).forEach(rule=>{const chip=document.createElement("span");chip.className="spec";const label=document.createElement("span");label.textContent=rule;const remove=document.createElement("button");remove.type="button";remove.textContent="×";remove.setAttribute("aria-label",`Remove ${rule}`);remove.addEventListener("click",async()=>{try{await api("/api/spec",{action:"remove",rule});await refresh()}catch(error){toast(error.message,true)}});chip.append(label,remove);specs.append(chip)});if(!(studio.specs||[]).length){const empty=document.createElement("span");empty.className="spec-empty";empty.textContent="No active rules";specs.append(empty)}
+  });
+  return fragment;
+}
+function addMessage(role) {
+  $("empty").hidden = true;
+  const node = el("div", "msg " + role);
+  $("stream").append(node);
+  scrollDown();
+  return node;
+}
+function section(title, content, open) {
+  const details = el("details");
+  details.open = open;
+  details.append(el("summary", "", title), content);
+  return details;
+}
+function diffBlock(diff) {
+  const pre = el("pre");
+  String(diff || "").split("\n").filter(Boolean).forEach((line) => {
+    let kind = "";
+    if (line.startsWith("+") && !line.startsWith("+++")) kind = "add";
+    else if (line.startsWith("-") && !line.startsWith("---")) kind = "remove";
+    else if (line.startsWith("@@")) kind = "hunk";
+    pre.append(el("span", "diffline " + kind, line));
+  });
+  if (!pre.childNodes.length) pre.textContent = "No changes.";
+  return pre;
+}
+function retireCard() {
+  if (!state.card) return;
+  state.card.buttons.forEach((node) => { node.disabled = true; });
+  state.card.results.replaceChildren();
+  state.card.badges.append(el("span", "badge warn", "Superseded"));
+  state.card = null;
+}
+function codeCard(host, data) {
+  retireCard();
+  const card = el("div", "card");
+  const head = el("div", "card-head"), badges = el("div", "badges");
+  head.append(el("span", "card-title", "workspace_script.py · working copy"), badges);
+  if (data.added_lines !== undefined) {
+    badges.append(el("span", "badge good", "+" + data.added_lines + " added"), el("span", "badge bad", "−" + data.removed_lines + " removed"));
+  }
+  const lines = data.line_count !== undefined ? data.line_count : data.code.replace(/\n$/, "").split("\n").length;
+  badges.append(el("span", "badge", lines + " lines"));
+  card.append(head, section("Code", highlight(data.code), true));
+  if (data.diff !== undefined) card.append(section("Unified diff", diffBlock(data.diff), false));
+  const warnings = data.token_guard_warnings || [];
+  if (warnings.length) {
+    const notices = el("div", "notices");
+    warnings.forEach((warning) => notices.append(el("div", "", warning.startsWith("[Token Guard]") ? warning : "[Token Guard] " + warning)));
+    card.append(notices);
+  }
+  const results = el("div", "results");
+  const current = {code: data.code, badges, results, buttons: []};
+  current.buttons = [
+    button("Run Safely", "button primary", () => exclusive(() => runCode(current))),
+    button("Save", "button", () => showSave(current)),
+    button("Undo", "button", () => showUndo(current)),
+  ];
+  const actions = el("div", "actions");
+  actions.append(...current.buttons);
+  card.append(actions, results);
+  host.append(card);
+  state.card = current;
+  scrollDown();
+}
+/* The server acts on the current working copy, so refuse if it moved on. */
+async function ensureCurrent(card) {
+  const status = await api("/api/status");
+  if (status.working_code !== card.code) {
+    retireCard();
+    codeCard(addMessage("assistant"), {code: status.working_code || ""});
+    throw new Error("The working copy changed. Review the latest version below.");
+  }
+}
+function panel(card, className) {
+  const node = el("div", "sub " + (className || ""));
+  card.results.replaceChildren(node);
+  return node;
+}
+function receipt(digest) {
+  const node = button("SHA-256 " + String(digest).slice(0, 16) + "…", "badge", async () => {
+    try { await navigator.clipboard.writeText(digest); toast("Full SHA-256 copied."); }
+    catch (_) { toast(digest); }
+  });
+  node.title = digest;
+  return node;
+}
+
+/* Run */
+async function runCode(card) {
+  await ensureCurrent(card);
+  panel(card).append(el("span", "thinking", "Checking the capability passport…"));
+  try {
+    const result = await api("/api/run", {});
+    result.approval_required ? showApproval(card, result) : showRun(card, result);
+  } catch (error) {
+    panel(card).append(el("span", "error-text wrap", error.message));
+  }
+}
+function showApproval(card, request) {
+  const box = panel(card, "approval");
+  box.append(el("strong", "", "Capability approval needed"));
+  if (request.error) box.append(el("span", "error-text", request.error));
+  const list = el("dl", "kv"), passport = request.passport || {};
+  ["domains", "write_paths", "allow_subprocess"].forEach((key) => {
+    const value = passport[key];
+    const shown = Array.isArray(value) ? (value.join(", ") || "none") : String(Boolean(value));
+    list.append(el("dt", "", key), el("dd", "wrap", shown));
+  });
+  box.append(list, el("span", "meta", "Approve & Run saves this passport for " + request.script + "; later runs use it without asking. Run Deny-All uses the default policy and saves nothing."));
+  const decide = (approve) => exclusive(async () => {
+    await ensureCurrent(card);
+    panel(card).append(el("span", "thinking", "Running…"));
+    try {
+      const result = await api("/api/run", {approve_passport: approve, script_sha256: request.script_sha256});
+      result.approval_required ? showApproval(card, result) : showRun(card, result);
+    } catch (error) {
+      panel(card).append(el("span", "error-text wrap", error.message));
     }
-    function renderStatus(data) {
-      const audit=data.audit||{}, counts=data.counts||{}; $("connection").textContent="Connected"; $("chain").textContent=audit.valid?"VERIFIED":"INVALID"; $("chain").className=audit.valid?"good":"bad";
-      $("runs").textContent=fmt(counts.governed_executions); $("blocked").textContent=fmt(counts.blocked_events); $("policy-count").textContent=fmt(counts.active_policies); $("updated").textContent=data.generated_at_utc?new Date(data.generated_at_utc).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"}):"Updated";
-      $("notice").textContent=(data.errors||[]).join(" · ");
-      const policies=Object.entries(data.policies||{}), policyHost=$("policies");policyHost.replaceChildren();
-      if(!policies.length){const empty=document.createElement("div");empty.className="empty";empty.textContent="No policy entries available.";policyHost.append(empty)}
-      policies.forEach(([name,policy])=>{const card=document.createElement("article");card.className="policy-card";const title=document.createElement("div");title.className="policy-title";const nameNode=document.createElement("span");nameNode.textContent=name;title.append(nameNode);if(name==="default"){const badge=document.createElement("em");badge.textContent="DENY BY DEFAULT";title.append(badge)}card.append(title);[["Domains",policy.domains],["Write paths",policy.write_paths],["Subprocess",[policy.allow_subprocess?"Allowed":"Blocked"]]].forEach(([label,values])=>{const line=document.createElement("div");line.className="cap";const strong=document.createElement("span");strong.textContent=label+": ";line.append(strong);const vals=Array.isArray(values)&&values.length?values:["none"];vals.forEach(value=>{const b=document.createElement("span");b.className="badge "+((value==="Blocked"||value==="none")?"denied":"");b.textContent=String(value);line.append(b)});card.append(line)});policyHost.append(card)});
-      table("audit",["Time","Event","Script","Exit","Receipt"],(audit.recent||[]).map(row=>[row.timestamp_utc,row.event,row.script,row.exit_code,row.entry_hash?String(row.entry_hash).slice(0,12)+"…":"—"]));
-      table("alerts",["Time","Coin","Signal","Funding"],(data.alerts?.rows||[]).map(row=>[row.timestamp_utc,row.coin,row.signal_type,row.ann_funding]));
-      renderStudio(data.studio);
-      if(data.working_code){$("code").textContent=data.working_code;$("working-name").textContent="workspace_script.py · working copy"}
+  });
+  const row = el("div", "row");
+  row.append(button("Approve & Run", "button primary", () => decide(true)), button("Run Deny-All", "button", () => decide(false)));
+  box.append(row);
+  scrollDown();
+}
+function showRun(card, result) {
+  const box = panel(card), row = el("div", "badges");
+  row.append(el("span", "badge " + (result.returncode === 0 ? "good" : "bad"), "exit " + result.returncode), el("span", "badge", "policy: " + result.policy_profile), receipt(result.receipt));
+  box.append(row, el("pre", "wrap", result.output || "(no output)"));
+  scrollDown();
+}
+
+/* Save and undo */
+function showSave(card) {
+  const box = panel(card), row = el("div", "row");
+  const input = el("input", "field");
+  input.value = "solution.py";
+  input.maxLength = 500;
+  input.setAttribute("aria-label", "Workspace save filename");
+  const submit = () => exclusive(async () => {
+    const filename = input.value.trim();
+    if (!filename) throw new Error("Enter a workspace filename.");
+    await ensureCurrent(card);
+    const result = await api("/api/save", {filename});
+    result.overwrite_required ? showOverwrite(card, filename, result) : showSaved(card, result);
+  });
+  input.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); submit(); } });
+  row.append(input, button("Save file", "button primary", submit));
+  box.append(el("span", "meta", "Save inside the workspace as"), row);
+  input.focus();
+}
+function showOverwrite(card, filename, info) {
+  const box = panel(card, "approval"), row = el("div", "row");
+  box.append(el("strong", "", info.filename + " already exists"), el("span", "meta", "A backup is created before it is replaced."), receipt(info.current_sha256));
+  row.append(
+    button("Back up and overwrite", "button primary", () => exclusive(async () => {
+      await ensureCurrent(card);
+      showSaved(card, await api("/api/save", {filename, approve_overwrite: true, expected_sha256: info.current_sha256}));
+    })),
+    button("Cancel", "button", () => card.results.replaceChildren())
+  );
+  box.append(row);
+}
+function showSaved(card, result) {
+  const box = panel(card), row = el("div", "badges");
+  row.append(el("span", "badge good", "Saved " + result.filename));
+  if (result.backup) row.append(el("span", "badge", "backup " + result.backup));
+  row.append(receipt(result.sha256));
+  box.append(row);
+}
+function showUndo(card) {
+  const box = panel(card), row = el("div", "row");
+  row.append(
+    button("Restore backup", "button primary", () => exclusive(async () => {
+      const result = await api("/api/undo", {});
+      const status = await api("/api/status");
+      const host = addMessage("assistant");
+      const badges = el("div", "badges");
+      badges.append(el("span", "badge good", "Restored " + result.filename), receipt(result.sha256));
+      host.append(badges);
+      codeCard(host, {code: status.working_code || ""});
+    })),
+    button("Cancel", "button", () => card.results.replaceChildren())
+  );
+  box.append(el("span", "meta", "Restore the latest saved file from its backup?"), row);
+}
+
+/* Chat */
+function send(text) {
+  let message = text.trim(), mode = state.mode;
+  if (!message) return;
+  const spec = message.match(/^\/spec\s+([\s\S]+)$/i);
+  if (spec) { changeSpec({action: "add", rule: spec[1].trim()}).then((ok) => { if (ok) resetInput(); }); return; }
+  const plan = message.match(/^\/plan(?:\s+([\s\S]*))?$/i);
+  if (plan) { mode = "plan"; message = (plan[1] || "").trim(); if (!message) return toast("Add a goal after /plan.", true); }
+  exclusive(async () => {
+    closeSpec();
+    addMessage("user").textContent = text.trim();
+    resetInput();
+    const reply = addMessage("assistant");
+    reply.append(el("span", "thinking", mode === "plan" ? "Planning and building step by step…" : "Thinking…"));
+    try {
+      const result = await api("/api/chat", {message, mode});
+      reply.replaceChildren();
+      if (result.plan) {
+        const list = el("ol");
+        result.plan.forEach((step) => list.append(el("li", "", step)));
+        reply.append(el("strong", "", "Completed plan"), list);
+      }
+      if (result.code !== undefined) {
+        if (!result.plan) reply.append(el("div", "", "Here’s the script. It passed your active rules and is ready to review."));
+        codeCard(reply, result);
+      } else {
+        reply.append(richText(result.reply || "The assistant returned no text."));
+      }
+      const usage = result.turn_usage || {};
+      const tokens = usage.input_tokens == null ? "" : " · " + fmt(usage.input_tokens) + " in / " + fmt(usage.output_tokens) + " out";
+      reply.append(el("div", "meta", (result.model || "") + tokens));
+    } catch (error) {
+      reply.replaceChildren(el("div", "error-text wrap", error.message));
+      if (!$("message").value) { $("message").value = text; grow(); }
     }
-    async function refresh(){try{renderStatus(await api("/api/status"))}catch(error){$("connection").textContent="Offline";$("notice").textContent=error.message}}
-    function setMode(mode){state.mode=mode;document.querySelectorAll("[data-mode]").forEach(button=>{const selected=button.dataset.mode===mode;button.classList.toggle("selected",selected);button.setAttribute("aria-pressed",String(selected))});$("mode-label").textContent=`${mode.toUpperCase()} MODE`}
-    document.querySelectorAll("[data-mode]").forEach(button=>button.addEventListener("click",()=>setMode(button.dataset.mode)));
-    $("refresh").addEventListener("click",refresh);
-    $("apply-model").addEventListener("click",async()=>{try{await api("/api/model",{selection:$("model").value});await refresh();toast("Model selection updated.")}catch(error){toast(error.message,true)}});
-    $("spec-form").addEventListener("submit",async event=>{event.preventDefault();const rule=$("spec-rule").value.trim();if(!rule)return;try{await api("/api/spec",{action:"add",rule});$("spec-rule").value="";await refresh();toast("Specification added.")}catch(error){toast(error.message,true)}});
-    $("clear-specs").addEventListener("click",async()=>{try{await api("/api/spec",{action:"clear"});await refresh();toast("Session specifications cleared.")}catch(error){toast(error.message,true)}});
-    $("chat-form").addEventListener("submit",async event=>{event.preventDefault();const input=$("message"),message=input.value.trim();if(!message)return;const send=$("send");send.disabled=true;send.textContent="Working…";addMessage("You",message);try{const result=await api("/api/chat",{message,mode:state.mode});addMessage("Foundry",result.reply||"The assistant returned no text.");if(result.code!==undefined){$("code").textContent=result.code;$("diff").replaceChildren();result.diff.split("\n").forEach(line=>{if(!line)return;const span=document.createElement("span");span.className="diffline "+(line.startsWith("+")&&!line.startsWith("+++")?"add":line.startsWith("-")&&!line.startsWith("---")?"remove":line.startsWith("@@")?"hunk":"");span.textContent=line;$("diff").append(span)});$("diff-count").textContent=`+${result.added_lines} −${result.removed_lines} lines · ${result.line_count} total`;$("warnings").textContent=(result.token_guard_warnings||[]).join(" · ")||"No Token Guard warnings."; $("editor-status").textContent="Contract passed · candidate ready for review";}input.value="";}catch(error){addMessage("Foundry",error.message);toast(error.message,true)}finally{await refresh();send.disabled=false;send.textContent="Send"}});
-    $("message").addEventListener("keydown",event=>{if(event.key==="Enter"&&!event.shiftKey){event.preventDefault();$("chat-form").requestSubmit()}});
-    function showOutput(title,text){$("output-title").textContent=title;$("output-text").textContent=text||"No output."; $("output").classList.add("show")}
-    function showApproval(title,copy,buttons){const host=$("approval");host.hidden=false;host.replaceChildren();const label=document.createElement("strong");label.textContent=title;const desc=document.createElement("div");desc.className="meta";desc.textContent=copy;host.append(label,desc);if(buttons){const row=document.createElement("div");row.className="approval-buttons";buttons.forEach(({label,action,kind})=>{const button=document.createElement("button");button.type="button";button.className="button "+(kind||"");button.textContent=label;button.addEventListener("click",action,{once:true});row.append(button)});host.append(row)}}
-    $("run").addEventListener("click",async()=>{const button=$("run");button.disabled=true;button.textContent="Checking…";$("approval").hidden=true;try{const result=await api("/api/run",{});if(result.approval_required){const passport=JSON.stringify(result.passport,null,2);showApproval("Review proposed passport",`${result.script} has no registered passport. Approve the listed capabilities, or run with the default deny policy.`,[{label:"Approve passport and run",kind:"primary",action:()=>executeRun(true,result.script_sha256)},{label:"Run with deny-by-default",action:()=>executeRun(false,result.script_sha256)}]);const pre=document.createElement("pre");pre.textContent=passport;$("approval").insertBefore(pre,$("approval").lastElementChild);toast("Review the passport before execution.");return}finishRun(result)}catch(error){toast(error.message,true)}finally{button.disabled=false;button.textContent="Run"}});
-    async function executeRun(approve,digest){$("approval").hidden=true;try{const result=await api("/api/run",{approve_passport:approve,script_sha256:digest});if(result.approval_required){toast(result.error||"The working script changed. Review the new passport.",true);$("run").click();return}finishRun(result)}catch(error){toast(error.message,true)}}
-    function finishRun(result){showOutput("Guarded run output",`Exit: ${result.returncode}\nPolicy: ${result.policy_profile}\nSHA-256: ${result.receipt}\n\n${result.output||"(no output)"}`);$("editor-status").textContent=`Run finished · exit ${result.returncode}`;toast(result.returncode===0?"Guarded run completed.":`Run exited with status ${result.returncode}.`);refresh()}
-    $("save-target").addEventListener("click",async()=>{const filename=$("target").value.trim();if(!filename)return toast("Enter a workspace filename.",true);try{const result=await api("/api/save",{filename});if(result.overwrite_required){state.overwrite={filename,sha:result.current_sha256};showApproval("Confirm overwrite",`${result.filename} already exists. Its current SHA-256 is ${result.current_sha256}. A backup will be created before replacement.`,[{label:"Cancel",action:async()=>{state.overwrite=null;$("approval").hidden=true;await api("/api/save",{filename,approve_overwrite:false})}},{label:"Back up and overwrite",kind:"primary",action:()=>confirmSave()}]);return}if(result.saved){$("target").value=result.filename;showOutput("Save receipt",`${result.filename}\nSHA-256: ${result.sha256}\nLines: ${result.line_count}`);$("editor-status").textContent=`Saved ${result.filename}`;await refresh();toast("Working code saved.")}}catch(error){toast(error.message,true)}});
-    async function confirmSave(){if(!state.overwrite)return;const {filename,sha}=state.overwrite;state.overwrite=null;$("approval").hidden=true;try{const result=await api("/api/save",{filename,approve_overwrite:true,expected_sha256:sha});showOutput("Save receipt",`${result.filename}\nBackup: ${result.backup}\nSHA-256: ${result.sha256}`);$("editor-status").textContent=`Saved ${result.filename}`;await refresh();toast("Saved with a backup.")}catch(error){toast(error.message,true)}}
-    $("undo").addEventListener("click",async()=>{if(!confirm("Restore the latest saved file from its backup?"))return;try{const result=await api("/api/undo",{});$("target").value=result.filename;$("editor-status").textContent=`Restored ${result.filename}`;await refresh();showOutput("Restore receipt",`${result.filename}\nSHA-256: ${result.sha256}`);toast("Backup restored.")}catch(error){toast(error.message,true)}});
-    $("demo").addEventListener("click",async event=>{const button=event.currentTarget;button.disabled=true;try{const result=await api("/api/demo",{});showOutput("Fixed security demo",`${result.timed_out?"Timed out":`Exit: ${result.returncode}`}\n\n${result.output||result.error||"(no output)"}`);toast(result.returncode===0?"Demo completed.":"Demo finished.");await refresh()}catch(error){toast(error.message,true)}finally{button.disabled=false}});
-    refresh();
-  })();
-  </script>
+    scrollDown();
+  });
+}
+function grow() {
+  const input = $("message");
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 200) + "px";
+}
+function resetInput() { $("message").value = ""; grow(); }
+
+/* Specs and model */
+async function changeSpec(body) {
+  try { await api("/api/spec", body); await refresh(); return true; }
+  catch (error) { toast(error.message, true); return false; }
+}
+function closeSpec() { $("spec-popover").hidden = true; $("spec-toggle").setAttribute("aria-expanded", "false"); }
+function renderStudio(studio) {
+  if (!studio) return;
+  const available = {};
+  (studio.available_models || []).forEach((entry) => { available[entry.provider] = entry.models; });
+  const select = $("model");
+  select.replaceChildren();
+  [["Gemini", "gemini", "gemini"], ["Groq", "groq", "groq"], ["Qwen", "openrouter", "qwen"], ["Ollama", "ollama", "ollama"], ["Custom", "openai", "openai"]].forEach(([label, provider, alias]) => {
+    if (alias === "openai" && !available.openai) return;
+    const option = el("option", "", available[provider] ? label : label + " (not set up)");
+    option.value = alias;
+    option.disabled = !available[provider];
+    option.selected = studio.provider === provider;
+    select.append(option);
+  });
+  select.title = studio.provider + ":" + studio.model;
+  const specs = studio.specs || [];
+  $("spec-toggle").textContent = specs.length ? "+ Spec · " + specs.length : "+ Spec";
+  $("specs").replaceChildren(...specs.map((rule) => {
+    const chip = el("span", "chip", rule);
+    const remove = button("×", "", () => changeSpec({action: "remove", rule}));
+    remove.setAttribute("aria-label", "Remove " + rule);
+    chip.append(remove);
+    return chip;
+  }));
+  if (!specs.length) $("specs").append(el("span", "meta", "No active rules"));
+  $("clear-specs").hidden = !specs.length;
+}
+
+/* Governance drawer */
+function fill(id, items, empty) {
+  $(id).replaceChildren(...(items.length ? items : [el("div", "meta", empty)]));
+}
+function item(title, tag, lines) {
+  const node = el("div", "item"), head = el("div", "item-head");
+  head.append(el("span", "", title));
+  if (tag) head.append(tag);
+  node.append(head, ...lines);
+  return node;
+}
+function renderStatus(data) {
+  const audit = data.audit || {}, counts = data.counts || {}, usage = (data.studio || {}).usage || {};
+  const cost = usage.session_cost || "$0.00";
+  $("status-text").textContent = (audit.valid ? "Chain Verified" : "Chain Invalid") + " · " + cost;
+  $("status-pill").className = "pill " + (audit.valid ? "good" : "bad");
+  $("chain").textContent = audit.valid ? "Verified" : "Invalid";
+  $("runs").textContent = fmt(counts.governed_executions);
+  $("blocked").textContent = fmt(counts.blocked_events);
+  $("policy-count").textContent = fmt(counts.active_policies);
+  $("tokens").textContent = fmt(usage.total_tokens);
+  $("cost").textContent = cost;
+  $("notice").textContent = (data.errors || []).join(" · ");
+  fill("policies", Object.entries(data.policies || {}).map(([name, policy]) => {
+    const list = el("dl", "kv");
+    [["domains", (policy.domains || []).join(", ") || "none"], ["write_paths", (policy.write_paths || []).join(", ") || "none"], ["allow_subprocess", String(Boolean(policy.allow_subprocess))]].forEach(([key, value]) => list.append(el("dt", "", key), el("dd", "", value)));
+    return item(name, name === "default" ? el("span", "badge warn", "deny by default") : null, [list]);
+  }), "No policy entries available.");
+  fill("audit", (audit.recent || []).map((row) => item(row.event || "unknown",
+    row.exit_code == null ? null : el("span", "badge " + (row.exit_code === 0 ? "good" : "bad"), "exit " + row.exit_code),
+    [el("span", "meta", [row.script, row.timestamp_utc].filter(Boolean).join(" · "))].concat(row.entry_hash ? [receipt(row.entry_hash)] : []))), "No audit records yet.");
+  fill("alerts", ((data.alerts || {}).rows || []).map((row) => item(row.coin + " · " + row.signal_type, null,
+    [el("span", "meta", "funding " + row.ann_funding + " · " + row.timestamp_utc)])), "No alerts in hl_funding.db.");
+  renderStudio(data.studio);
+  $("show-working").hidden = !data.working_code;
+}
+async function refresh() {
+  try { state.status = await api("/api/status"); renderStatus(state.status); }
+  catch (error) {
+    $("status-text").textContent = "Offline";
+    $("status-pill").className = "pill bad";
+    $("notice").textContent = error.message;
+  }
+}
+function setDrawer(open) {
+  $("drawer").classList.toggle("open", open);
+  $("backdrop").hidden = !open;
+  $("status-pill").setAttribute("aria-expanded", String(open));
+  if (open) { refresh(); $("drawer-close").focus(); } else $("status-pill").focus();
+}
+
+$("status-pill").addEventListener("click", () => setDrawer(true));
+$("drawer-close").addEventListener("click", () => setDrawer(false));
+$("backdrop").addEventListener("click", () => setDrawer(false));
+$("refresh").addEventListener("click", refresh);
+$("demo").addEventListener("click", () => exclusive(async () => {
+  const host = addMessage("assistant");
+  host.append(el("span", "thinking", "Running the fixed security demo…"));
+  try {
+    const result = await api("/api/demo", {});
+    const card = el("div", "card"), head = el("div", "card-head");
+    head.append(el("span", "card-title", "Security demo"), el("span", "badge " + (result.returncode === 0 ? "good" : "bad"), result.timed_out ? "timed out" : "exit " + result.returncode));
+    card.append(head, el("pre", "wrap", result.output || result.error || "(no output)"));
+    host.replaceChildren(card);
+  } catch (error) {
+    host.replaceChildren(el("div", "error-text wrap", error.message));
+  }
+  scrollDown();
+}));
+$("show-working").addEventListener("click", () => {
+  const code = (state.status || {}).working_code;
+  if (code) codeCard(addMessage("assistant"), {code});
+});
+document.querySelectorAll("[data-prompt]").forEach((node) => node.addEventListener("click", () => send(node.dataset.prompt)));
+document.querySelectorAll("[data-mode]").forEach((node) => node.addEventListener("click", () => {
+  state.mode = node.dataset.mode;
+  document.querySelectorAll("[data-mode]").forEach((other) => other.setAttribute("aria-pressed", String(other === node)));
+}));
+$("model").addEventListener("change", () => exclusive(async () => {
+  await api("/api/model", {selection: $("model").value});
+  toast("Model updated.");
+}));
+$("spec-toggle").addEventListener("click", () => {
+  const open = $("spec-popover").hidden;
+  $("spec-popover").hidden = !open;
+  $("spec-toggle").setAttribute("aria-expanded", String(open));
+  if (open) $("spec-rule").focus();
+});
+const addRule = async (rule) => { if (rule && await changeSpec({action: "add", rule})) $("spec-rule").value = ""; };
+$("spec-add").addEventListener("click", () => addRule($("spec-rule").value.trim()));
+$("spec-rule").addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); addRule($("spec-rule").value.trim()); } });
+document.querySelectorAll("[data-rule]").forEach((node) => node.addEventListener("click", () => addRule(node.dataset.rule)));
+$("clear-specs").addEventListener("click", () => changeSpec({action: "clear"}));
+$("chat-form").addEventListener("submit", (event) => { event.preventDefault(); if (!state.busy) send($("message").value); });
+$("message").addEventListener("input", grow);
+$("message").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); $("chat-form").requestSubmit(); }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  closeSpec();
+  if ($("drawer").classList.contains("open")) setDrawer(false);
+});
+refresh();
+})();
+</script>
 </body>
 </html>
 """
-HTML_PAGE = STUDIO_HTML_PAGE
 
 
 def _read_policies() -> tuple[dict[str, Any], str | None]:
@@ -641,6 +908,25 @@ def _read_working_script() -> tuple[Path, str]:
         raise main.AssistantError(f"Could not read the working script: {error}") from None
 
 
+def _store_candidate(
+    state: dict[str, Any], before_path: Path, before: str, code: str
+) -> dict[str, Any]:
+    """Save a validated candidate as the working copy and describe the change."""
+    main._save_code(code)
+    diff, added, removed = main._render_unified_diff(
+        before, code, before_path.name, before_path.name
+    )
+    state["working_code"] = code
+    return {
+        "code": code,
+        "diff": diff,
+        "added_lines": added,
+        "removed_lines": removed,
+        "line_count": main.source_line_count(code),
+        "token_guard_warnings": main.token_guard_warnings(code),
+    }
+
+
 def _request_body(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
     try:
         length = int(handler.headers.get("Content-Length", "0"))
@@ -803,8 +1089,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             raise OverflowError("The message is too long.")
         if mode is None:
             mode = "chat"
-        if mode not in {"chat", "code"}:
-            raise ValueError("Mode must be chat or code.")
+        if mode not in {"chat", "code", "auto", "plan"}:
+            raise ValueError("Mode must be chat, code, auto, or plan.")
+        prompt = message.strip()
+        if mode == "auto":
+            is_code, prompt = main.classify_request(prompt)
+            if not prompt:
+                raise ValueError("Describe what you want after /code.")
+            mode = "code" if is_code else "chat"
 
         state = _session_state(self)
         with SESSION_LOCK:
@@ -812,7 +1104,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             assistant.ensure_configured()
             state["mode"] = mode
             try:
-                completion = assistant.respond(message.strip(), is_code=(mode == "code"))
+                if mode == "plan":
+                    self._plan(state, assistant, prompt)
+                    return
+                completion = assistant.respond(prompt, is_code=(mode == "code"))
                 response: dict[str, Any] = {
                     "reply": completion.text,
                     "mode": mode,
@@ -837,25 +1132,62 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     if len(compliant) > 100_000:
                         self._json(413, {"error": "The generated script is too large."})
                         return
-                    main._save_code(compliant)
                     if assistant.messages and assistant.messages[-1]["role"] == "assistant":
                         response["reply"] = assistant.messages[-1]["content"]
-                    diff, added, removed = main._render_unified_diff(
-                        before, compliant, before_path.name, before_path.name
+                    response.update(
+                        _store_candidate(state, before_path, before, compliant)
                     )
-                    state["working_code"] = compliant
-                    response.update({
-                        "code": compliant,
-                        "diff": diff,
-                        "added_lines": added,
-                        "removed_lines": removed,
-                        "line_count": main.source_line_count(compliant),
-                        "token_guard_warnings": main.token_guard_warnings(compliant),
-                    })
                 response["usage"] = _assistant_payload(assistant, mode)["usage"]
                 self._json(200, response)
             except main.AssistantError as error:
                 self._json(502, {"error": str(error)})
+
+    def _plan(
+        self,
+        state: dict[str, Any],
+        assistant: main.CodingAssistant,
+        goal: str,
+    ) -> None:
+        """Run the CLI's bounded planner; only the finished script is saved."""
+        before_path, before = _read_working_script()
+        steps = main._request_plan(assistant, goal)
+        current = before
+        for index, step in enumerate(steps, 1):
+            completion = assistant.respond(
+                "Implement this milestone as a complete Python program in exactly "
+                "one ```python code block, with no prose. Preserve existing "
+                "functionality and build only this milestone onto the current "
+                "script. Active /spec rules are mandatory requirements.\n\n"
+                f"Overall goal:\n{goal}\n\n"
+                f"Milestone {index} of {len(steps)}:\n{step}\n\n"
+                f"Current working script:\n```python\n{current}```",
+                is_code=True,
+            )
+            validated = main._validate_plan_candidate(
+                assistant,
+                main.extract_code(completion.text),
+                final_step=index == len(steps),
+            )
+            if validated is None:
+                self._json(422, {
+                    "error": (
+                        f"Plan step {index} of {len(steps)} did not pass validation. "
+                        "The working script was not changed."
+                    ),
+                })
+                return
+            current = validated
+        if len(current) > 100_000:
+            self._json(413, {"error": "The generated script is too large."})
+            return
+        response = _store_candidate(state, before_path, before, current)
+        response.update({
+            "mode": "plan",
+            "plan": steps,
+            "model": f"{assistant.provider}:{assistant.model}",
+            "usage": _assistant_payload(assistant, "plan")["usage"],
+        })
+        self._json(200, response)
 
     def _select_model(self, payload: dict[str, Any]) -> None:
         _only_fields(payload, {"selection"})

@@ -570,6 +570,54 @@ class DashboardRouteTests(unittest.TestCase):
             )
         self.assertEqual(wrong_type.exception.code, 400)
 
+    def _completions(self, *texts):
+        self._request("/api/status").read()
+        assistant = FakeAssistant.instances[-1]
+        assistant.responses = [
+            main.Completion(text, "gemini", "gemini-3.5-flash-lite", 1, 1)
+            for text in texts
+        ]
+        return assistant
+
+    def test_auto_mode_uses_cli_intent_detection(self):
+        self._completions("Plain answer", "```python\nprint('auto')\n```")
+        chat = json.load(self._json_request("/api/chat", {"message": "Hello", "mode": "auto"}))
+        self.assertEqual(chat["mode"], "chat")
+        self.assertNotIn("code", chat)
+        code = json.load(self._json_request(
+            "/api/chat", {"message": "/code print auto", "mode": "auto"}
+        ))
+        self.assertEqual(code["mode"], "code")
+        self.assertEqual(code["code"], "print('auto')\n")
+
+    def test_plan_mode_saves_only_the_finished_script(self):
+        assistant = self._completions(
+            '["First step", "Second step"]',
+            "```python\nprint('one')\n```",
+            "```python\nprint('two')\n```",
+        )
+        result = json.load(self._json_request("/api/chat", {"message": "Build it", "mode": "plan"}))
+        self.assertEqual(result["plan"], ["First step", "Second step"])
+        self.assertEqual(result["code"], "print('two')\n")
+        self.assertEqual(
+            self.script_path.read_text(encoding="utf-8"), "print('two')\n"
+        )
+        self.assertIn("print('one')", assistant.messages[-2]["content"])
+
+    def test_failed_plan_step_leaves_working_script_unchanged(self):
+        broken = "```python\ndef broken(:\n```"
+        self._completions(
+            '["First step", "Second step"]',
+            "```python\nprint('one')\n```",
+            *([broken] * (main.MAX_SPEC_REPAIRS + 1)),
+        )
+        with self.assertRaises(HTTPError) as caught:
+            self._json_request("/api/chat", {"message": "Build it", "mode": "plan"})
+        self.assertEqual(caught.exception.code, 422)
+        self.assertEqual(
+            self.script_path.read_text(encoding="utf-8"), 'print("workspace")\n'
+        )
+
     def test_dashboard_cli_uses_loopback_port_5000_and_accepts_overrides(self):
         with patch.object(dashboard, "ThreadingHTTPServer") as server_type:
             server_type.return_value.server_address = ("127.0.0.1", 5000)
