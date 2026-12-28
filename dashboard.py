@@ -1058,14 +1058,9 @@ def _allowed_origin_host(host: str, scheme: str) -> tuple[str, int | None] | Non
         return None
     if not hostname or parsed.username or parsed.password:
         return None
-    local = hostname in {"127.0.0.1", "localhost", "::1"}
-    preview = any(
-        hostname.endswith(suffix)
-        for suffix in (".replit.dev", ".replit.app", ".repl.co")
-    )
-    if (local and scheme != "http") or (preview and scheme != "https"):
-        return None
-    if not local and not preview:
+    # Any domain (including custom ones) is fine over HTTPS. Plain HTTP stays
+    # limited to loopback, which also blocks DNS rebinding of a local server.
+    if scheme != "https" and hostname not in {"127.0.0.1", "localhost", "::1"}:
         return None
     return hostname, port
 
@@ -1088,14 +1083,22 @@ def _same_origin(handler: BaseHTTPRequestHandler) -> bool:
             return False
         origin_port = parsed.port
         origin_host = (parsed.hostname or "").lower().rstrip(".")
-        host_parts = _allowed_origin_host(handler.headers.get("Host", ""), parsed.scheme)
-        if not origin_host or host_parts is None:
-            return False
-        host_name, host_port = host_parts
-        if origin_host != host_name:
+        if not origin_host:
             return False
         default_port = 443 if parsed.scheme == "https" else 80
-        return (origin_port or default_port) == (host_port or default_port)
+        # Browsers cannot set X-Forwarded-Host cross-origin without a CORS
+        # preflight, which this server never approves.
+        forwarded = handler.headers.get("X-Forwarded-Host", "").split(",")[0]
+        for host in (handler.headers.get("Host", ""), forwarded.strip()):
+            host_parts = _allowed_origin_host(host, parsed.scheme)
+            if host_parts is None:
+                continue
+            host_name, host_port = host_parts
+            if (origin_host, origin_port or default_port) == (
+                host_name, host_port or default_port
+            ):
+                return True
+        return False
     except ValueError:
         return False
 
@@ -1123,7 +1126,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             secure = (
                 "; Secure"
                 if self.headers.get("X-Forwarded-Proto") == "https"
-                or _allowed_origin_host(self.headers.get("Host", ""), "https")
+                or (_allowed_origin_host(self.headers.get("Host", ""), "https")
+                    or ("",))[0].endswith((".replit.dev", ".replit.app", ".repl.co"))
                 else ""
             )
             self.send_header(

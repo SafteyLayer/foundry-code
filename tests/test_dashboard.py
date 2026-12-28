@@ -551,6 +551,44 @@ class DashboardRouteTests(unittest.TestCase):
             "Host": "attacker.example",
         })))
 
+    def test_same_origin_accepts_matching_custom_domains_over_https(self):
+        def check(origin, host, forwarded=None):
+            headers = {"Origin": origin, "Host": host}
+            if forwarded is not None:
+                headers["X-Forwarded-Host"] = forwarded
+            return dashboard._same_origin(SimpleNamespace(headers=headers))
+
+        for domain in ("foundry-code.io", "www.foundry-code.io", "demo.example.org"):
+            origin = f"https://{domain}"
+            self.assertTrue(check(origin, domain))
+            self.assertTrue(check(origin, f"{domain}:443"))
+            self.assertTrue(check(origin, "10.0.0.5:5000", domain))
+            self.assertTrue(check(origin, "internal", f"{domain}, proxy.internal"))
+        for origin, host, forwarded in (
+            ("https://evil.example", "foundry-code.io", None),
+            ("https://evil.example", "internal", "foundry-code.io"),
+            ("https://evil.example", "internal", "foundry-code.io, evil.example"),
+            ("https://www.foundry-code.io", "foundry-code.io", None),
+            ("https://foundry-code.io.evil.example", "foundry-code.io", None),
+            ("https://foundry-code.io:8443", "foundry-code.io", None),
+            ("http://foundry-code.io", "foundry-code.io", None),
+            ("null", "foundry-code.io", None),
+        ):
+            with self.subTest(origin=origin, host=host, forwarded=forwarded):
+                self.assertFalse(check(origin, host, forwarded))
+
+    def test_custom_domain_requests_are_accepted_by_the_server(self):
+        origin = "https://foundry-code.io"
+        for headers in (
+            {"Origin": origin, "Host": "foundry-code.io"},
+            {"Origin": origin, "X-Forwarded-Host": "foundry-code.io"},
+        ):
+            response = self._json_request(
+                "/api/spec", {"action": "clear"}, headers=headers
+            )
+            self.assertEqual(response.status, 200)
+            response.read()
+
     def test_demo_rejects_arbitrary_command_fields(self):
         with self.assertRaises(HTTPError) as caught:
             self._json_request("/api/demo", {"command": "touch pwned"})
